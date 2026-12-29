@@ -5619,7 +5619,7 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
         if (mmd2maxConvergeGate sc[1]) do
         (
             convergeExit = "gate"
-            break
+            exit
         )
     )
     local gateHit = (convergeExit == "gate")

@@ -86,17 +86,37 @@ class PassOrderTests(unittest.TestCase):
 
 
 class GateReadingTests(unittest.TestCase):
-    def check_gate(self, *, iters="3", reason="gate", satisfied="true", last="0"):
+    def test_maxscript_exits_as_soon_as_direction_fit_passes(self):
+        # MAXScript 里单独一行 break 只会读取变量，达标后仍然会继续摆骨。
+        start = SCRIPT.index("for passNo = 1 to MMD2MAX_CONVERGE_MAX")
+        end = SCRIPT.index('local gateHit =', start)
+        self.assertRegex(
+            SCRIPT[start:end],
+            r'if\s+\(mmd2maxConvergeGate\s+sc\[1\]\)\s+do\s+'
+            r'\(\s*convergeExit\s*=\s*"gate"\s+exit\s*\)',
+        )
+
+    def check_gate(self, *, iters="3", reason="gate", satisfied="true",
+                   first="4", second="3", last="0"):
         rows = [
             dict(phase="converge", check=check, subject=subject, actual=value)
             for check, subject, value in (
                 ("iters", "-", iters), ("exit_reason", "-", reason),
-                ("gate_satisfied", "-", satisfied), ("dir_over", "1", "4"),
-                ("dir_over", "2", "3"), ("dir_over", "3", last),
+                ("gate_satisfied", "-", satisfied), ("dir_over", "1", first),
+                ("dir_over", "2", second), ("dir_over", "3", last),
             ) if value is not None
         ]
         rows.append(dict(phase="pass", check="ran", subject="converge", actual="1"))
         return passes.audit_gate(rows)
+
+    def test_stops_on_first_zero_direction_count(self):
+        self.assertEqual([], self.check_gate(iters="1", first="0", second=None, last=None))
+        self.assertEqual([], self.check_gate(iters="2", second="0", last=None))
+        # 0 → 0 → 0 的最后一遍也达标，仍应检出多跑的两遍。
+        self.assertTrue(self.check_gate(first="0", second="0"))
+        self.assertTrue(self.check_gate(first=None))
+        self.assertTrue(self.check_gate(second="1.5"))
+        self.assertTrue(self.check_gate(second="0", reason="ceiling", satisfied="false", last="2"))
 
     def test_accepts_both_valid_last_iteration_outcomes(self):
         self.assertEqual([], self.check_gate(iters="3.0"))

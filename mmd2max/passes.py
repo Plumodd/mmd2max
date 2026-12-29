@@ -578,7 +578,7 @@ def _integer_reading(value: str | None) -> Decimal | None:
 
 def audit_gate(report_rows: list[dict[str, str]],
                ran: dict[str, list[int]] | None = None) -> list[str]:
-    """核对出口理由、遍数、达标位和最后一遍实测的方向超标数。
+    """核对出口理由、遍数、达标位和每一遍实测的方向超标数。
 
     为什么值得单独判：撞上限这件事以前在日志里没有任何痕迹（第 3 遍的日志行和真达标
     的第 3 遍一模一样），所以「循环停了」到底是不是「判据过了」根本无从分辨。
@@ -630,15 +630,18 @@ def audit_gate(report_rows: list[dict[str, str]],
             problems.append(f"{p.id} 报出口={reason} 时 gate_satisfied 应为 {expected}，"
                             f"实际为 {satisfied!r}")
         if phase == "converge":
-            # 与 mmd2maxConvergeGate 一致。即使最后一遍恰好达标，也应记录为 gate。
-            last = str(int(used))
-            reading = values.get((phase, "dir_over", last))
-            over = _integer_reading(reading)
-            if over is None or over < 0:
-                problems.append(f"{phase}/dir_over 第 {last} 遍缺少有效的非负整数读数，"
-                                f"实际为 {reading!r}")
-            elif (over == 0) != (reason == want):
-                problems.append(f"{phase}/dir_over 第 {last} 遍为 {over}，与出口 {reason} 矛盾")
+            # 首次达到零就应结束。只看最后一遍会漏掉达标后继续摆骨的情况。
+            for step in range(1, int(used) + 1):
+                reading = values.get((phase, "dir_over", str(step)))
+                over = _integer_reading(reading)
+                if over is None or over < 0:
+                    problems.append(f"{phase}/dir_over 第 {step} 遍缺少有效的非负整数读数，"
+                                    f"实际为 {reading!r}")
+                elif step < used and over == 0:
+                    problems.append(f"{phase}/dir_over 第 {step} 遍已达标，却继续执行到第 {used} 遍")
+                    break
+                elif step == used and (over == 0) != (reason == want):
+                    problems.append(f"{phase}/dir_over 第 {step} 遍为 {over}，与出口 {reason} 矛盾")
     return problems
 
 
