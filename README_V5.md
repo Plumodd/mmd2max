@@ -1,173 +1,155 @@
-# mmd2max v5
+# mmd2max v5 进阶指南
 
-把 MMD 的 PMX 2.0 / 2.1 角色模型导入 3ds Max 2022。程序生成 OBJ、贴图和骨架数据表，自动创建 Biped、绑定 Skin、装配 Morpher 表情，并可生成物理代理。PMD 需要先在模型编辑器中另存为 PMX。
+[返回首页](README.md) · [参数与路径](#options) · [绑定与修形](#knee) · [验收与排错](#checks) · [源码与构建](#build)
 
-## 当前开发版的蒙皮与膝部修形
+第一次使用可从[图形界面](README.md#第一次使用)开始。下面的命令在 Windows PowerShell 中运行。示例假设 `Demo.pmx` 与 `mmd2max.exe` 位于同一目录，模型与贴图需要自行准备。
 
-仓库根目录的 `mmd2max.exe` 已包含以下改动。旧场景会保留原来的修改器和贴图连接。需要使用新版绑定时，请在独立目录重新导出 PMX，再装配为新的 Max 文件。
+<a name="options"></a>
 
-Max 导入器会把底色位图的 Alpha 通道接入物理材质的 Cutout 或标准材质的不透明度贴图。眼罩网纱、丝带、头发高光和重叠衣料可以保留透明边缘。原 PNG 和 UV 不变。检查报告会核对底色贴图数、已连接的透明通道数、缺失文件和材质错误。MMD 球面高光与 Toon 着色效果仍需按所用渲染器调整。
+## 参数与输出路径
 
-GUI 在生成脚本和装配前会核对源文件、导出参数与数据表。切换同名模型时，请改用另一个输出目录，或先备份已有成果再确认覆盖。
+### 先导出，再装配
 
-导出时默认启用蒙皮增强。程序按每侧的实际骨长和截面选择连续的膝部网格，分开处理髌骨前方的体积和膝窝后方的折叠。向后屈膝时，折痕由内向外延伸，接触区两壁共享一条缓弧。中等屈膝时按小腿本身的轴向和静止半径恢复肌腹，深屈时将峰顶分摊到相邻截面，避免膝下出现突出的尖角。符合条件的贴身重合层使用相同位移。识别到同侧短裤口和完整腿带后，深屈膝也会调整这两层衣料。
-
-在 3ds Max 2022 中退出 Biped 的 Figure 模式，转动 `Bip001 L Calf` 或 `Bip001 R Calf`。先看 65°、90° 和 115°，再检查 130°，最后回到直腿。左右独立，控制器读取骨骼相对角度。修改器堆栈中的 `Knee Contact` 在 Skin 下方，和表情 Morpher 分开。可以临时关闭它比较同姿势下的变化。不要在 Skin 上方再手动叠加一次同样的修形。
-
-- `<模型名>_knee_poses.tsv` 记录各角度的稀疏顶点位移。没有符合条件的闭合膝部截面时会跳过这项修形。不要把另一份模型的校正表复制过来。
-- `<模型名>_source_audit.json` 记录源文件中的可疑骨骼继承、IK、关节和贴图引用。报告不会改写原始 PMX。
-- 这套算法使用姿势修形，未计算软组织动力学或全身布料碰撞。极限深蹲、鞋跟与裙摆、模型自带的重叠装饰需要单独检查。原网格较稀疏时轮廓仍可能有折角。
-- 实现参考了 [character-rig-craft 的修形与验收建议](https://github.com/YILING0013/character-rig-craft/blob/main/references/corrective-deformation.md) 和 [姿势空间变形](https://www.scribblethink.org/Work/PSD/PSD.pdf)。使用原生 Morpher 和 Biped 控制器，不需要另外安装插件。
-
----
-
-## 一、两种用法
-
-### 1. 不需要 Python：双击 `mmd2max.exe`
-
-- **双击** → 图形界面（选 PMX、调参数、点导出/装配）
-- **命令行**（同一个 exe，三种子命令）：
-
-```
-mmd2max.exe --model "D:/models/角色.pmx"
-mmd2max.exe --model "D:/models/角色.pmx" --drop-guides
-mmd2max.exe --obj-run "test_runs/角色" 角色 --shot
+```powershell
+.\mmd2max.exe --model ".\Demo.pmx" --height 160
+.\mmd2max.exe --obj-run ".\test_runs\Demo" "Demo" --shot
 ```
 
-### 2. 有 Python 3.8+（含 tkinter）：源码版
+`--model` 接受一个 PMX 文件，也接受只含一个 PMX 的目录。它生成 OBJ、MTL、贴图副本、数据表和 `mmd2max_run.ms`，到此不会启动 Max。`--obj-run` 的两个位置参数分别是导出目录和**不带扩展名的模型名**。它会按本次选项重新生成脚本。
 
-- 双击 `启动GUI.bat`，或 `python tools/gui.py [模型.pmx]`
-- 命令行：`python tools/run_model.py <pmx> [参数]` 导出，`python tools/obj_run.py <产物目录> <模型名> [参数]` 装配
-
-| 参数 | 作用 |
+| 导出选项 | 作用 |
 | --- | --- |
-| `--drop-guides` | 不导出辅助骨（IK / 物理哑骨 / 表情骨等） |
-| `--height N` | 目标身高厘米数，默认 160 |
-| `--min-weight N` | 权重剪枝阈值，默认 0 |
-| `--no-skin-enhance` | 导出时关闭额外蒙皮增强和膝部姿势修形 |
-| `--overwrite` | 仅用于导出，允许替换来自另一目录的同名模型产物 |
-| `--compare-textures` | 在源文件审计中逐像素对比候选重复 PNG，最多两对 |
-| `--shot` | 装配结束后出视口截图 |
-| `--physics` | 生成物理刚体代理 |
-| `--no-skin` | 装配时不绑 Skin |
-| `--gen-only` | 只生成交互式 MAXScript，不启动 3ds Max |
-| `--manual` | 启动 Max 后交给用户操作，不轮询或自动退出 |
-| `--quit` | 装配结束后让 3ds Max 自己退出（默认**保留现场**供检视） |
+| `--height 160` | 按目标身高换算比例，单位为厘米，默认 160 |
+| `--min-weight 0` | 设定骨骼总权重阈值，默认 0。调高前先检查手指、衣袖和小饰件 |
+| `--drop-guides` | 移除没有蒙皮权重和刚体的辅助节点 |
+| `--clavicle-trim 2` | 在身体中线附近裁剪锁骨影响，单位为厘米，默认 0 表示关闭 |
+| `--no-skin-enhance` | 关闭额外的关节、衣袖、硬饰件蒙皮处理和膝部姿势修形 |
+| `--compare-textures` | 在源模型检查中逐像素比较可能重复的 PNG，最多两对 |
+| `--overwrite` | 允许替换记录为来自其他路径的同名导出。操作前先备份手工修改的文件 |
 
-GUI 里点「导出并装配」已把两步串好，一般不用手打命令行。
-
-**附属骨改挂**（GUI 的 `nearest` / `hierarchy` 单选，命令行第 7 参数）：决定裙摆、
-领口、头发等附属骨链根挂到哪根 Biped 骨。默认 `nearest` 只把「PMX 原父在腰以下
-（Pelvis / Spine）」的链根按几何最近提级；原父已是胸腔及以上
-（Spine1 / Spine2 / Neck / Head）的链根一律保持 PMX 原父，避免领口骨被几何吸附
-到脖子上。`hierarchy` 则所有附属骨都跟随原作者层级。
-**注意：策略是在导出时算进 `bones.tsv` 的 `max_parent` 列的，改策略或升级版本后
-必须重新导出 PMX 才生效**；拿旧产物重新装配不会重算父级。
-
-**锁骨权重裁剪**（可选，默认关）：MMD 原作者常把锁骨内侧到上胸一片刷给「左肩/右肩」
-骨（抬臂时领口跟随）；转成 Biped 后 `Bip001 L/R Clavicle` 成了整条手臂的根，
-转动会同时甩手臂并带上胸，观感上像带错了权重。这是**动画意图的取舍，不是缺陷**，
-原 PMX 与导出产物逐顶点完全一致。若确实想让胸腔完全不跟锁骨走，可开这个开关：
-
-| 入口 | 写法 |
+| 装配选项 | 作用 |
 | --- | --- |
-| GUI | 「锁骨权重裁剪（cm，0=关）」输入框 |
-| 命令行导出 | `python -m mmd2max.export_obj <pmx> <目录> ... --clavicle-trim 2` |
-| 一条龙 / exe | `mmd2max.exe --model <pmx或目录> --clavicle-trim 2` |
+| `--shot` | 将视口截图保存到导出目录下的 `shots/` |
+| `--no-skin` | 只检查导入和建骨流程，跳过 Skin 绑定 |
+| `--physics` | 创建刚体及关节代理。导出时也传入此选项，可让两个阶段生成的脚本设置一致 |
+| `--gen-only` | 只生成供手动运行的交互脚本，对应界面的「② 生成 .ms」 |
+| `--manual` | 启动交互式 Max，后续交给操作者，程序不再轮询结果 |
+| `--quit` | 自动装配结束后退出本次启动的 Max 进程，适用于批量测试 |
 
-`T` 是裁剪宽度（厘米）：右肩裁 `x > −T`、左肩裁 `x < T` 的顶点，被裁掉的肩骨权重
-按该顶点其余骨的原权重比例重新分配（权重总和不变，主要由「上半身2 / Bip001 Spine1」
-接手）。林尼 24037 顶点的实测影响面：
+`--gen-only`、`--manual`、`--quit` 三者互斥。默认自动装配会保留 Max 窗口。自动模式只允许重置无文件名、无物体且没有未保存更改的空场景。手动执行脚本前先保存当前工作，在空场景里运行本次生成的 `mmd2max_run.ms`。
 
-| T | 影响顶点 | 让出权重 | 其中主控(≥0.5) |
-| --- | --- | --- | --- |
-| 0（只削越中线） | 129 | 2.9 | 0 |
-| 2（默认示例） | 404 | 26.2 | 0 |
-| 4 | 941 | 102.4 | 12 |
-| 6 | 1197 | 203.9 | 92 |
+### 换盘或指定 Max 版本
 
-温和档（T≤2）不动任何主控顶点，大概率看不出变化；要明显改善需 T≥4，代价是
-明显偏离原作者绑定。**改了必须重新导出 PMX 才生效**——阈值在导出时算进
-`weights.tsv`，装配侧改不动；`MMD2MAX.CFG` 里没有这个键，避免误以为改配置能切换。
-导出产物 `<名>_meta.tsv` 的 `clavicle_trim_cm` 一行记录这一份是按哪个 T 导的。
+默认根目录是 EXE 所在目录，源码版使用仓库根目录。设置以下环境变量后，在**同一个 PowerShell 窗口**中启动程序。按本机情况替换两个路径。
 
----
-
-## 二、产物写在哪
-
-默认全部写在 **exe / 仓库自己所在目录**：
-
-```
-test_runs/<模型名>/    OBJ / MTL / 贴图 / 各种 .tsv / mmd2max_run.ms / <模型名>.max / shots/
+```powershell
+$env:MMD2MAX_APP_DIR = "D:\MMDWork"
+$env:MMD2MAX_MAX_EXE = "C:\Program Files\Autodesk\3ds Max 2022\3dsmax.exe"
+.\mmd2max.exe
 ```
 
-想让产物落到别的盘，设环境变量 `MMD2MAX_APP_DIR=D:/输出根`，不用改代码。
+本例的默认输出为 `D:\MMDWork\test_runs\Demo\`。图形界面也可以直接修改「输出目录」。未指定程序路径时，工具会检查注册表和常见安装目录，优先寻找 3ds Max 2022。
 
----
+<a name="knee"></a>
 
-## 三、改骨骼分类 / Biped 映射，不用重新打包
+## 绑定与修形
 
-在 exe 旁边建 `mmd2max\configs\` 并放入三份 JSON（`pmx_definition.json`、`biped_definition.json`、`biped_to_pmx_mapping.json`），程序优先读你放的这一份；没有才用包内自带那份。源码版直接改 `mmd2max/configs/`。
+### 选择骨骼层级
 
----
+图形界面默认使用 `useful` 骨架模式和 `nearest` 附属骨改挂。建议先在「预览」中检查链根的计划父级，再决定是否切换。
 
-## 四、边界（必须说清）
+- **`nearest`** 允许腰部附近符合条件的独立骨链改挂到较近的脊柱骨。原本跟随上胸、颈部或头部的链根保留原有父级关系，减少领口被带向脖子的情况。
+- **`hierarchy`** 按原模型的父子关系处理附属骨。需要保留原作者设计的跟随方式时，可以切换后对比。
 
-1. **3ds Max 本体装不进 exe**。目标机器仍需 3ds Max 2022，程序会自动发现安装位置（不写死 C 盘路径）。没装 Max 时导出段照跑，装配段会报「找不到 3dsmax.exe」。
-2. **onefile 是 2 个进程**（引导进程 + 真正干活的）。要强制结束请用「任务管理器 → 结束进程树」或 `taskkill /T`。
-3. 杀毒软件 / SmartScreen 可能拦未签名的单文件 exe（onefile 会在临时目录自解压）。这是打包方式的固有现象；介意就用源码版 + `启动GUI.bat`。
-4. 自动装配只重置无文件名、无物体且无未保存更改的空场景。已有场景会中止自动装配。手动加载请先用 `--gen-only` 生成交互脚本，遇到已有场景时会先询问。装配默认保留现场，`--quit` 仅用于本次自动启动的空白进程，不能和 `--gen-only` 或 `--manual` 同时使用。
+父级结果写入 `<模型名>_bones.tsv` 的 `max_parent` 列。身高、层级、权重和修形参数在导出时计算。更改这些选项后请重新执行「① 导出 OBJ+TSV」，再装配新场景。旧场景里的修改器和材质连接会保持原样。
 
----
+### 检查膝窝与小腿
 
-## 五、目录结构（最小核心）
+默认启用「优化关节、衣袖和硬饰件蒙皮」。程序根据左右腿各自的骨长和网格截面计算修形，让膝窝从内侧开始贴合，维持膝盖前方和小腿的体积。符合条件的重合层、短裤口和腿带也会跟随调整。
 
+1. 在 3ds Max 中退出 Biped 的 Figure 模式。选中 `Bip001 L Calf` 或 `Bip001 R Calf`。
+2. 从侧面依次观察约 65°、90°、115° 和 130° 的屈膝姿势，再伸直。检查膝窝是否出现尖角、小腿是否突然变窄、衣料是否穿插。
+3. 保持同一姿势，切换 Skin 下方的 `Knee Contact` 修改器比较效果。它由两侧骨骼的相对角度分别驱动，独立于表情 Morpher。无需在 Skin 上方重复添加。
+
+`<模型名>_knee_poses.tsv` 保存各个姿势的顶点位移，只适用于对应网格。没有符合条件的连续闭合截面时会跳过这项修形。网格过疏、深蹲时的裙摆碰撞等情况仍需手工检查。
+
+这部分实现参考了 [character-rig-craft 的修形建议](https://github.com/YILING0013/character-rig-craft/blob/main/references/corrective-deformation.md) 与 [Pose Space Deformation](https://www.scribblethink.org/Work/PSD/PSD.pdf)。修形使用 Max 原生 Morpher 和 Biped 控制器，无需额外插件。
+
+### 调整上胸跟随
+
+转动锁骨时，部分 PMX 模型的领口或上胸会跟着移动。先检查原模型的肩骨权重。若希望减少这种牵动，可在「锁骨权重裁剪」输入 `2` 厘米，再与关闭裁剪的结果对比。
+
+程序将中线附近被裁掉的肩骨权重按比例分配给该顶点的其他骨骼。宽度越大，越可能改变原有的抬臂效果。导出后可在 `<模型名>_meta.tsv` 中查看 `clavicle_trim_cm`，在 `<模型名>_weights.tsv` 中核对权重。
+
+<a name="checks"></a>
+
+## 验收与排错
+
+完成自动装配后，先查看本轮 `MMD2MAX.CHECK`。`PASS` 表示该项通过，`FAIL` 表示检查失败，`SKIP` 表示本轮没有执行该项。例如模型没有顶点表情时，对应的 Morpher 检查可能跳过。即使已有 `.max` 文件，也需要核对失败项和实际姿势。
+
+| 遇到的情况 | 建议检查 |
+| --- | --- |
+| 找不到 `3dsmax.exe` | 确认本机已安装 Max，按上文指定 `MMD2MAX_MAX_EXE` 的完整路径 |
+| 提示同名模型或参数变化 | 选择新输出目录，重新导出。`mmd2max_export.json` 记录来源、参数和数据表校验信息 |
+| 骨骼、IK 或关节跟随异常 | 先看「警告」和 `<模型名>_source_audit.json`，核对源 PMX 的父级、继承和 IK 设置。检查过程不会改写原 PMX |
+| 丝带、网纱或发梢显示黑边 | 先查 `textures/` 是否缺图，再查原图 Alpha。物理材质看 Cutout，标准材质看 Opacity。转移工程后按需重新链接贴图 |
+| 装配中止或未生成检查表 | 先看界面「输出」和 `<模型名>_objrun.log`。如有错误截图，再查 `shots/` |
+| 检查项失败 | 按 `MMD2MAX.CHECK` 的阶段和检查名，核对 `MMD2MAX.VERDICTS` 中的预期值与 `MMD2MAX.REPORT` 中的实测值 |
+
+[反馈问题](https://github.com/Plumodd/mmd2max/issues)时请附程序版本或提交号、Max 版本、操作步骤和相关失败行。可附局部截图，请先移除私人路径，确认素材允许公开。
+
+<a name="build"></a>
+
+## 源码运行与构建
+
+在完整项目根目录运行。日常使用只依赖 Python 标准库，图形界面需要 Tkinter。以下命令使用 Windows Python 启动器，已用 Python 3.12 测试。
+
+```powershell
+# 双击 启动GUI.bat 也可以打开界面
+py -3 tools/gui.py
+
+# 或逐步执行导出、装配
+py -3 tools/run_model.py ".\Demo.pmx"
+py -3 tools/obj_run.py ".\test_runs\Demo" "Demo" --shot
 ```
-mmd2max_v5/
-├── mmd2max.exe              单文件可执行（GUI + 命令行）
-├── README_V5.md             本文
-├── 启动GUI.bat              源码版 GUI 启动器
-├── mmd2max/                 Python 包
-│   ├── *.py                 导出、语义映射、坐标、判据、配置路径
-│   └── configs/*.json       骨骼定义 / Biped 映射（唯一事实来源）
-├── scripts/
-│   └── max_import_obj.ms    3ds Max 装配脚本模板
-└── tools/
-    ├── mmd2max_exe.py       exe 入口（三种跑法）
-    ├── gui.py / run_model.py / obj_run.py
-    ├── desktop.py / uia_dialog.py    Windows 弹窗处理
-    └── check_ms.py / check_verdicts.py  运行期静态体检与判据汇总
+
+### 关键文件
+
+| 路径 | 用途 |
+| --- | --- |
+| [mmd2max/](mmd2max/) | PMX 读取、骨骼映射、蒙皮处理和导出 |
+| [mmd2max/configs/](mmd2max/configs/) | PMX 骨骼定义、Biped 定义与映射表 |
+| [tools/gui.py](tools/gui.py) | 界面与预览 |
+| [tools/run_model.py](tools/run_model.py) · [tools/obj_run.py](tools/obj_run.py) | 命令行导出与场景装配 |
+| [scripts/max_import_obj.ms](scripts/max_import_obj.ms) | Max 端建骨、绑定、材质和验收脚本模板 |
+| [tools/mmd2max_exe.py](tools/mmd2max_exe.py) | 单文件版入口 |
+| [tests/](tests/) | 回归测试 |
+
+要在单文件版中自定义骨骼映射，请将 [configs](mmd2max/configs/) 里的 `pmx_definition.json`、`biped_definition.json` 和 `biped_to_pmx_mapping.json` 一起复制到输出根目录下的 `mmd2max\configs\`，再编辑副本。程序优先读取这套配置，无需重新打包。
+
+### 测试和打包
+
+```powershell
+py -3 -B -m unittest discover -s tests
+py -3 -B tools/check_ms.py scripts/max_import_obj.ms
 ```
 
-依赖：**全部 Python 标准库**（GUI 用 tkinter），无第三方包。PyInstaller 只是构建工具，不进运行路径。
+以下命令将构建依赖和产物放在 `outputs/` 下，生成 `outputs\dist\mmd2max.exe`。请使用含 Tkinter 的 Python 环境。
 
----
-
-## 六、重建 exe
-
-在一次性 venv 里构建，避免污染运行目录。Windows 下 `--add-data` 必须用**绝对路径**（相对路径会按 `--specpath` 解析，实测报 `Unable to find …\scripts`）：
-
-```bat
-python -m venv %TEMP%\mmd2max_build_venv
-%TEMP%\mmd2max_build_venv\Scripts\python -m pip install pyinstaller
-
-%TEMP%\mmd2max_build_venv\Scripts\python -m PyInstaller --noconfirm --clean ^
-  --onefile --console --name mmd2max --paths ".;tools" ^
-  --add-data "<v5绝对路径>\scripts;scripts" ^
-  --add-data "<v5绝对路径>\mmd2max\configs;mmd2max\configs" ^
-  --distpath <构建目录>\dist --workpath <构建目录>\build --specpath <构建目录> ^
-  tools\mmd2max_exe.py
+```powershell
+$root = (Get-Location).Path
+$out = Join-Path $root "outputs"
+py -3 -m venv "$out\build-env"
+$python = "$out\build-env\Scripts\python.exe"
+& $python -m pip install pyinstaller
+& $python -m PyInstaller --noconfirm --clean --onefile --console `
+  --name mmd2max --paths ".;tools" `
+  --add-data "$root\scripts;scripts" `
+  --add-data "$root\mmd2max\configs;mmd2max\configs" `
+  --distpath "$out\dist" --workpath "$out\work" --specpath "$out\spec" `
+  "$root\tools\mmd2max_exe.py"
 ```
 
-几条不能改的口径：
+保留 `--console` 以输出装配日志，使用绝对路径打包脚本和配置。入口中的 `multiprocessing.freeze_support()` 用于 Windows 多进程导出，`-OO` 会移除帮助文本所依赖的文档字符串。
 
-- **`--console` 而非 `--windowed`**：窗口化会把 `sys.stdout` 变成 None，而导出/装配整条链路靠 print 报数。
-- **不用 `-OO`**：`run_model.main()` 的用法文本就是它的 `__doc__`，优化掉 docstring 会删掉参数提示。
-- **`multiprocessing.freeze_support()` 必须是入口 `__main__` 第一句**：`export_obj.export()` 用 `ProcessPoolExecutor`，Windows 只有 spawn，冻结后子进程就是这个 exe 自己；不先认下来会 `BrokenProcessPool`。
-- 构建 Python 必须带 **tkinter**（打 GUI）。
-
----
-
-## 七、自检口径
-
-不是「exe 能双击就算好」，而是**源码跑 vs exe 跑逐字节对撞**：同一份 PMX、同一组开关，两边各导一遍，整目录（含贴图）比哈希；差异只允许来自根路径字符串。exe 还应能自己驱动 3ds Max 跑完整一轮装配并让判据全绿。
+发布前，用同一份 PMX 和相同参数分别运行源码版和 EXE。对比导出的网格、权重表和贴图，再用 EXE 调用 Max，核对场景、检查表和视口截图。
