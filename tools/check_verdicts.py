@@ -30,6 +30,7 @@ v3 的验收写在 MAXScript 里，`成功=39 失败=0` 由脚本自己数、自
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from collections import Counter
 from pathlib import Path
@@ -68,6 +69,13 @@ def is_bool_text(text: str) -> bool:
     return text.strip().lower() in ("true", "false")
 
 
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("非有限数")
+    return value
+
+
 def grade(row: dict[str, str], actual: str) -> tuple[str, str]:
     """一行判据 + Max 的读数 → (状态, 说明)。
 
@@ -86,8 +94,8 @@ def grade(row: dict[str, str], actual: str) -> tuple[str, str]:
         # 单向门槛：低于 expected 才是缺陷，高于它没有代价（见 verdicts 模块文档）。
         # 不许退化成 abs() 比较 —— 那样「拍得比要求更近」也会红。
         try:
-            limit = float(row["expected"])
-            got = float(actual)
+            limit = _finite(row["expected"])
+            got = _finite(actual)
         except ValueError:
             return FAIL, f"门槛 {row['expected']}，但读数不是数字：{actual!r}"
         if got >= limit:
@@ -97,10 +105,12 @@ def grade(row: dict[str, str], actual: str) -> tuple[str, str]:
         # `min` 的镜像：高于 expected 才是缺陷（例：取景带的下沿必须低过胸骨，
         # 带框得更宽不是缺陷）。同样不许退化成 abs()。
         try:
-            limit = float(row["expected"])
-            got = float(actual)
+            limit = _finite(row["expected"])
+            got = _finite(actual)
         except ValueError:
             return FAIL, f"上限 {row['expected']}，但读数不是数字：{actual!r}"
+        if row.get("phase") == "leg_hinge" and row.get("check") == "angle_deg" and got < 0:
+            return FAIL, f"终帧膝铰链偏角不能为负数：{actual!r}"
         if got <= limit:
             return PASS, f"{got} ≤ 上限 {limit}"
         return FAIL, f"{got} > 上限 {limit}：这一行的读数比要求的还高"
@@ -109,9 +119,9 @@ def grade(row: dict[str, str], actual: str) -> tuple[str, str]:
             return PASS, f"= {row['expected']}"
         return FAIL, f"期望 {row['expected']}，实报 {actual}"
     try:
-        want = float(row["expected"])
-        limit = float(row["tol"])
-        got = float(actual)
+        want = _finite(row["expected"])
+        limit = _finite(row["tol"])
+        got = _finite(actual)
     except ValueError:
         return FAIL, f"期望 {row['expected']}（容差 {row['tol']}），" \
                      f"但读数不是数字：{actual!r}"
@@ -180,7 +190,12 @@ def read_pair(spec_path: Path, report_path: Path) -> tuple[
     if problems:
         return [], {}, [], problems
 
+    spec_keys = set()
     for row in spec_rows:
+        key = row["phase"], row["check"], row["subject"]
+        if key in spec_keys:
+            problems.append(f"规格表判据重复：{'/'.join(key)}")
+        spec_keys.add(key)
         # 名单只有 verdicts.KINDS/WHENS 一处：这两行以前各写一份字面量元组，#70 加 `max`
         # 时源码侧改了、这里没跟上，于是规格表里两条合法的行被判成「未知 kind」而整轮
         # 拒收 —— 同一件事写两处，其中一处必然滞后。
@@ -228,18 +243,32 @@ def check(base: Path, *, spec_path: Path | None = None,
     counts: Counter[str] = Counter()
     by_kind: Counter[tuple[str, str]] = Counter()
 
+    # 导出时还不知道收敛循环会跑几遍。Max 报过的每一遍都必须有完整读数，
+    # 只有提前达标后没有执行的那几遍才可以整组缺席。遍数自身由 audit_gate 校验。
+    try:
+        iters = _finite(look.get(("converge", "iters", GLOBAL), ("0", 0))[0])
+    except ValueError:
+        iters = 0
+    measured = {str(n) for n in range(1, verdicts.CONVERGE_MAX_PASSES + 1) if n <= iters}
+    finish_ran = (PASS_PHASE, passes.RAN_CHECK, "finish_pose") in look
     for row in spec_rows:
         key = (row["phase"], row["check"], row["subject"])
         hit = look.get(key)
+        executed = ((row["phase"] == "converge" and row["subject"] in measured)
+                    or (finish_ran and row["phase"] in ("pose_end", "rotate_end")))
         if hit is None:
-            if row["when"] == "always":
+            if row["when"] == "always" or executed:
                 status, note = FAIL, f"必须出现的读数没有报（expected {row['expected'] or '—'}）"
             else:
                 status, note = SKIP, NO_STEP_NOTE
         else:
             actual, times = hit
             status, note = grade(row, actual)
-            if times > 1:
+            # 这些最终验收值每个主体只量一次，不能用后写的成功值掩盖同键失败。
+            if times > 1 and row["phase"] in ("skin", "skin_rb", "morpher", "physics_rb",
+                                              "shot_rb", "leg_hinge", "converge"):
+                status, note = FAIL, f"同一读数重复上报 {times} 次"
+            elif times > 1:
                 note += f"（同键报了 {times} 次，取最后一次）"
         counts[status] += 1
         by_kind[(row["kind"], status)] += 1
@@ -252,6 +281,7 @@ def check(base: Path, *, spec_path: Path | None = None,
     extras = sorted(set(look) - keys)
     if extras:
         counts[FAIL] += len(extras)
+        by_kind[("orphan", FAIL)] += len(extras)
         for key in extras:
             results.append((FAIL, key[0], key[1], key[2], "", "", "orphan",
                             look[key][0], "规格表里没有这一行 = 这个读数没人判"))

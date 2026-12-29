@@ -10,7 +10,10 @@
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import math
+import json
 import os
 import re
 import string
@@ -24,15 +27,7 @@ PROJECT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(PROJECT))
 
-from desktop import (  # noqa: E402
-    capture_region,
-    capture_screen,
-    find_windows,
-    list_windows,
-    focus,
-    paste_text,
-    press_keys,
-)
+from desktop import capture_region, find_windows  # noqa: E402
 from mmd2max import app_paths, console, passes  # noqa: E402
 from mmd2max.targets import TARGETS, cfg_values as target_cfg_values  # noqa: E402
 from mmd2max.verdicts import (  # noqa: E402
@@ -47,7 +42,7 @@ from mmd2max.verdicts import (  # noqa: E402
     skin_expectation,
     spec_text,
 )
-from uia_dialog import invoke_safe_button  # noqa: E402
+from uia_dialog import SAFE_STARTUP_BUTTONS, invoke_safe_button  # noqa: E402
 
 # 装配目标值在 CFG 里的键名（顺序 = mmd2max.targets.TARGETS 的声明顺序）。
 # 只在这里取一次 keys()：Max 侧 mmd2maxLoadCfg 逐键必读，名单和 targets 分叉就是缺键中止。
@@ -163,14 +158,6 @@ def max_startup_dirs(exe: Path) -> list[Path]:
 
 SHOTS = app_paths.shots_dir()
 TEMPLATE = app_paths.template_ms()
-
-# 启动弹窗白名单：标题关键字 -> 唯一允许点的那个按钮的确切名字。
-# 这两个框都是「点它什么都不改」的确认键；右边那个 "Restore Factory Settings…"
-# 会把用户的 Max 设置清零，永远不在候选里，也永远不点。
-SAFE_STARTUP_BUTTONS = {
-    "Startup Failure": "Continue Without Restore",
-    "Heads Up": "Continue",
-}
 
 
 def log(message: str) -> None:
@@ -362,6 +349,94 @@ def read_meta(base: Path, stem: str) -> dict:
     return values
 
 
+def _vertex_number(field: str, total: int | None) -> int:
+    if not field.isascii() or not field.isdecimal():
+        raise ValueError("顶点索引必须是非负整数")
+    vertex = int(field)
+    if total is not None and vertex >= total:
+        raise ValueError("顶点索引越界")
+    return vertex
+
+
+def _validate_knee_rows(lines: list[str], vertex_count: int | None) -> None:
+    """在开 Max 之前拒绝会被强制类型转换吞掉的无效数据。"""
+    chains, intervals, vertices = {}, {}, set()
+    previous = None
+    for line in lines:
+        side, thigh, calf, foot, low, peak, high, vid, dx, dy, dz = line.split("\t")
+        indices = tuple(_vertex_number(n, None) for n in (thigh, calf, foot))
+        if side not in ("L", "R") or len(set(indices)) != 3:
+            raise ValueError("骨链无效")
+        if chains.setdefault(side, indices) != indices:
+            raise ValueError("同一侧的骨链不一致")
+        lo, pk, hi = map(float, (low, peak, high))
+        if not (0 <= lo < pk <= hi <= 180):
+            raise ValueError("角度区间非法")
+        block = (side, pk)
+        if block != previous:
+            if block in intervals or len(intervals) >= 100:
+                raise ValueError("通道重复或超出 100 个")
+            intervals[block] = (lo, hi)
+            previous = block
+            vertices.clear()
+        if intervals[block] != (lo, hi):
+            raise ValueError("通道区间不一致")
+        vertex = _vertex_number(vid, vertex_count)
+        if vertex in vertices:
+            raise ValueError("同一通道中顶点重复")
+        vertices.add(vertex)
+        if any(not math.isfinite(n) or abs(n) >= 3.4e38 for n in map(float, (dx, dy, dz))):
+            raise ValueError("顶点偏移超出浮点数范围")
+
+
+def _prepare_knee_poses(base: Path, stem: str, meta: dict, vertex_count: int | None = None) -> None:
+    from mmd2max.knee_contact import HEADER
+    target = base / "knee_poses.tsv"
+    if "knee_pose_rows" not in meta:
+        target.write_text(HEADER + "\n", encoding="utf-8")
+        return
+    source = base / f"{stem}_knee_poses.tsv"
+    if not source.is_file():
+        raise SystemExit(f"缺少膝部校正表 {source}，请重新导出模型。")
+    content = source.read_bytes()
+    rows = content.decode("utf-8").splitlines()
+    if (not rows or rows[0] != HEADER or str(len(rows) - 1) != meta["knee_pose_rows"]):
+        raise SystemExit(f"膝部校正表与导出记录不一致 {source}，请重新导出模型。")
+    try:
+        _validate_knee_rows(rows[1:], vertex_count)
+    except ValueError as error:
+        raise SystemExit(f"膝部校正表 {source} 无效，{error}。请重新导出。") from error
+    target.write_bytes(content)
+
+
+def _prepare_joint_blend(base: Path, stem: str, meta: dict, vertex_count: int | None = None) -> None:
+    """空表表示旧产物或关闭增强。切换模型时不能继承目录中上一次的混合值。"""
+    target = base / "joint_blend.tsv"
+    header = "vertex_index\tdq_weight"
+    if "joint_blend_count" not in meta:
+        target.write_text(header + "\n", encoding="utf-8")
+        return
+    source = base / f"{stem}_joint_blend.tsv"
+    if not source.is_file():
+        raise SystemExit(f"缺少关节混合表 {source}，请重新导出模型。")
+    content = source.read_bytes()
+    rows = content.decode("utf-8").splitlines()
+    if (not rows or rows[0] != header
+            or str(len(rows) - 1) != meta["joint_blend_count"]):
+        raise SystemExit(f"关节混合表与导出记录不一致 {source}，请重新导出模型。")
+    seen = set()
+    try:
+        for row in rows[1:]:
+            index, ratio = row.split("\t")
+            vi = _vertex_number(index, vertex_count)
+            if vi in seen or not 0. <= float(ratio) <= 1.:
+                raise ValueError("顶点重复或权重超出 0 到 1")
+            seen.add(vi)
+    except ValueError as error:
+        raise SystemExit(f"关节混合表 {source} 无效，{error}。请重新导出。") from error
+    target.write_bytes(content)
+
+
 def build_cfg(base: Path, stem: str, vertex_count: int, skin: bool = True,
               suffix: str | None = None, shot: bool = False,
               physics: bool = False, interactive: bool = False,
@@ -377,6 +452,15 @@ def build_cfg(base: Path, stem: str, vertex_count: int, skin: bool = True,
     """
     meta = read_meta(base, stem)
     inputs = _ascii_inputs(base, stem, physics)
+    if physics and not inputs["physics"]:
+        raise SystemExit("已要求生成物理代理，但缺少物理表，请重新导出模型。")
+    if int(meta.get("morph_count", 0)) > 0 and not inputs["morphs"]:
+        raise SystemExit("导出记录包含表情，但缺少表情表，请重新导出模型。")
+    if skin:
+        if not inputs["sdef"] and (meta.get("has_sdef") == "1" or meta.get("has_qdef") == "1"):
+            raise SystemExit("源模型含 SDEF/QDEF，但缺少顶点清单，请重新导出模型。")
+        _prepare_joint_blend(base, stem, meta, vertex_count)
+        _prepare_knee_poses(base, stem, meta, vertex_count)
     out_name = stem if suffix is None else f"{stem}_{suffix}"
     cfg = {
         "MMD2MAX_OBJ": str(inputs["obj"]),
@@ -414,7 +498,7 @@ def build_cfg(base: Path, stem: str, vertex_count: int, skin: bool = True,
         # --quit 是回滚位（回到 #136 及以前的「跑完自己干净退出」）。
         # 这格是**条件表达式**不是常量：`test_no_cfg_bool_is_written_as_a_constant`
         # 会拦下只能取一个值的假开关。
-        "MMD2MAX_KEEPOPEN": "true" if keep_open else "false",
+        "MMD2MAX_KEEPOPEN": "true" if interactive or keep_open else "false",
     }
     # 目标值（容差/开关）只有一个来源：mmd2max.targets。以前它们是 .ms 里的 `global X = 3.0`，
     # Python 侧看不见这些判据，也就没法校验（M2 的 verdicts 表要用的正是这几个数）。
@@ -650,6 +734,9 @@ def verdicts_text(base: Path, stem: str, cfg: dict) -> str:
             morph_count=int(meta["morph_count"]),
             physics=physics,
             skin=cfg["MMD2MAX_SKIN"] == "true",
+            shot=cfg["MMD2MAX_SHOT"] == "true",
+            bitmap_slots=int(meta.get("bitmap_slots", 0)),
+            alpha_slots=int(meta.get("alpha_slots", 0)),
             foot_reach=cfg["MMD2MAX_FOOTREACH"] == "true",
             toe_ground=cfg["MMD2MAX_TOE_GROUND"] == "true",
             rollback=cfg["MMD2MAX_ROLLBACK"] == "true",
@@ -706,7 +793,7 @@ def _esc(path: Path) -> str:
     return str(path).replace("\\", "\\\\").replace('"', '\\"')
 
 
-def handle_startup_dialog() -> bool:
+def handle_startup_dialog(pid: int) -> bool:
     """处理挡路的启动弹窗。只按 UIA 按钮名点白名单里那一个，其余一律不动。
 
     旧写法是「find_windows → 截图找最右侧色块 → 按坐标 click」，两处都会出事：
@@ -717,10 +804,10 @@ def handle_startup_dialog() -> bool:
     """
     handled = False
     for needle, button in SAFE_STARTUP_BUTTONS.items():
-        ok, info = invoke_safe_button(needle, button)
+        ok, info = invoke_safe_button(needle, button, pid=pid)
         if not info["windows"]:
             continue                      # 没弹这个框是常态，不打日志刷屏
-        _capture_best_effort(needle)
+        _capture_best_effort(needle, pid)
         if ok:
             log(f"已按名字点掉「{needle}」里的 {button}"
                 f"（观测按钮：{[b['name'] for b in info['buttons']]}）")
@@ -732,11 +819,11 @@ def handle_startup_dialog() -> bool:
     return handled
 
 
-def _capture_best_effort(needle: str) -> None:
+def _capture_best_effort(needle: str, pid: int) -> None:
     """能给 Win32 矩形就顺手截一张，纯留证据；拿不到也不算失败。"""
     try:
-        hits = find_windows(needle)
-        if not hits:
+        hits = [w for w in find_windows(needle) if w.get("pid") == pid]
+        if len(hits) != 1:
             return
         left, top, right, bottom = hits[0]["rect"]
         if right - left <= 0 or bottom - top <= 0:
@@ -757,7 +844,7 @@ NO_MARKER_TIMEOUT = 900
 # .ms 在「保存 / 判据报告 / 视口截图全部落盘」之后打的一行哨兵（mmd2maxMain 收尾）。
 # KEEPOPEN=true 时上层靠它收尾：success.json 刻意排在截图之前（截图出错不该毁掉产物），
 # 只等标记就返回会撞上还在写 REPORT 的截图阶段。
-DONE_SENTINEL = "MMD2MAX_DONE"
+DONE_SENTINEL = "装配收尾完成 MMD2MAX_DONE"
 
 
 def max_should_stay_open(keep_open: bool, dialog_seen: bool) -> bool:
@@ -812,40 +899,6 @@ def clear_stale_round(paths: list[Path]) -> tuple[Path, OSError] | None:
         except OSError as error:
             return path, error
     return None
-
-
-def main_window(require_idle: bool = True) -> dict | None:
-    """找到 Max 主窗口。require_idle 为真时排除标题带「未响应」的窗口。"""
-    for window in list_windows():
-        title = window["title"]
-        if "3ds Max" not in title:
-            continue
-        if "Startup Failure" in title:
-            continue
-        if require_idle and "未响应" in title:
-            continue
-        if window["rect"][2] - window["rect"][0] > 900:
-            return window
-    return None
-
-
-def run_via_listener(script: Path) -> bool:
-    """聚焦 Max -> F11 打开 MAXScript 监听器 -> 粘贴 fileIn -> 回车。"""
-    window = main_window()
-    if window is None:
-        log("未找到空闲的 Max 主窗口")
-        return False
-    log(f"聚焦主窗口 {window['title'].strip()!r}")
-    focus(window["hwnd"])
-    time.sleep(1.5)
-    press_keys("F11")
-    time.sleep(2.5)
-    command = f'fileIn @"{script}"'
-    log(f"粘贴命令：{command}")
-    paste_text(command)
-    time.sleep(0.8)
-    press_keys("ENTER")
-    return True
 
 
 FLOATER_CLASS = "maxscriptdialog"     # 插件浮动面板（BsKeyTools 等）的窗口类，标题恒为空
@@ -911,11 +964,6 @@ def handle_maxscript_dialog(capture_dir: Path | None = None,
     return None
 
 
-def handle_dialogs() -> None:
-    handle_startup_dialog()
-    handle_maxscript_dialog()
-
-
 def failure_note(error_file: Path, cfg_error: Path) -> str | None:
     """本轮已落盘的失败原因（error.txt 正文），没有则 None。
 
@@ -933,7 +981,7 @@ def result_code(base: Path, name_part: str, dialog_seen: bool = False,
                 dialog_path: str | None = None) -> int:
     """把「跑完之后磁盘上有什么」翻译成退出码。只有 0 才允许 GUI 报「完成」。
 
-    四个产物路径全部由 (目录, 输出名) 推出，所以这里不接 main() 的局部变量，
+    产物路径全部由 (目录, 输出名) 推出，所以这里不接 main() 的局部变量，
     单测得以在不启动 Max 的前提下逐种组合核对。
     """
     marker = base / f"{name_part}.success.json"
@@ -948,18 +996,36 @@ def result_code(base: Path, name_part: str, dialog_seen: bool = False,
         if marker.is_file() and max_file.is_file():
             log(f"  注意：{max_file} 已落盘，但后置步骤抛错（可用但不算全绿）")
         return 4
-    if marker.is_file() and max_file.is_file():
-        log(f"完成：{max_file}")
-        return 0
-    log("失败：本轮没有可交付的装配结果（GUI 不许报「完成」）")
-    if marker.is_file():
-        log(f"  成功标记在，但场景文件缺失：{max_file}（saveMaxFile 没落盘）")
-        return 6
     if dialog_seen:
         log(f"  MAXScript 报错弹窗（截图：{dialog_path}），Max 现场已保留")
         return 3
-    log(f"  无成功标记、无 error.txt：超时或 Max 自行退出。日志：{logfile}")
-    return 5
+    if not marker.is_file():
+        log(f"  无成功标记、无 error.txt：超时或 Max 自行退出。日志：{logfile}")
+        return 5
+    # 标记在截图和报告之前写出，不能把空标记、上次的场景或提前中断当成本轮完成。
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8-sig"))
+        if (not isinstance(payload, dict) or payload.get("success") is not True
+                or not isinstance(payload.get("output"), str)
+                or Path(payload["output"]) != max_file):
+            log(f"  成功标记无效或输出路径与本轮不符：{marker}")
+            return 6
+        if not max_file.is_file() or not max_file.stat().st_size:
+            log(f"  场景文件缺失或为空：{max_file}")
+            return 6
+    except (OSError, ValueError) as error:
+        log(f"  无法核对成功标记或场景文件：{error}")
+        return 6
+    try:
+        finished = DONE_SENTINEL in logfile.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        log(f"  无法读取收尾日志：{error}")
+        return 5
+    if not finished:
+        log(f"  场景已保存，但没有收尾记录，报告或截图可能不完整：{logfile}")
+        return 5
+    log(f"场景已保存，待核验判据：{max_file}")
+    return 0
 
 
 def verdict_gate(base: Path, max_file: Path | None = None) -> int:
@@ -993,45 +1059,29 @@ def main() -> int:
     # 本地代码页（这台机 cp936，而 cp936 编不出 ⇒），冻结的 exe 更是默认就撞上。
     # 读数进日志 —— 下一轮想知道这轮的公告按什么编码写的，不必拿 `?` 号去猜。
     log(f"控制台 {console.adopt_utf8_console()}")
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if len(args) < 2:
-        log('用法: python tools/obj_run.py <obj目录> <模型名> [--no-skin] [--physics] '
-            '[--shot] [--manual] [--gen-only] [--quit]')
-        return 2
-    if len(args) > 2:
-        # v2 的第三个位置参数是装配模式（bone / biped）；v3 只剩 Biped + 附属骨。
-        # 宁可报错也不要悄悄忽略旧命令行，否则用户以为跑了 biped 其实参数没生效。
-        log(f"多余的位置参数 {args[2:]}：v3 不再支持模式选择，固定为 Biped + 附属骨。")
-        return 2
-    base = Path(args[0]).resolve()
-    stem = args[1]
-    # --no-skin：只导入网格与建骨，不挂 Skin。用于快速冒烟，验证脚本能跑通。
-    skin = "--no-skin" not in sys.argv
+    parser = argparse.ArgumentParser(prog="obj_run", allow_abbrev=False)
+    parser.add_argument("base", type=Path, help="导出目录")
+    parser.add_argument("stem", help="PMX 文件名，不含扩展名")
+    parser.add_argument("--no-skin", action="store_true")
+    parser.add_argument("--physics", action="store_true")
+    parser.add_argument("--shot", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--manual", action="store_true", help="打开交互式 Max，不轮询")
+    mode.add_argument("--gen-only", action="store_true", help="只生成交互式脚本")
+    mode.add_argument("--quit", action="store_true", help="自动装配完成后退出本次新开的 Max")
+    args = parser.parse_args()
+    base = args.base.resolve()
+    stem = args.stem
+    if (not stem.strip() or stem in {".", ".."} or stem.endswith((" ", "."))
+            or re.search(r'[\\/:*?"<>|\x00-\x1f]', stem)):
+        parser.error("模型名必须是文件名主体，不能包含目录、盘符或控制字符")
+    skin = not args.no_skin
+    physics, shot = args.physics, args.shot
     suffix = None if skin else "noskin"
-    # 物理（刚体/关节代理）改为**默认关闭**：用户明确要求「裙子上挂 Bone 就够，
-    # 不要刚体」。需要时显式传 --physics 才生成。
-    physics = "--physics" in sys.argv
-    # 默认（无物理）输出就用干净名字：克雷薇.max；只有显式开物理才加 _phys。
     if physics:
         suffix = f"{suffix}_phys" if suffix else "phys"
-    # --shot：装配完成后额外抓正视图/顶视图线框截图，便于核对骨骼贴合。
-    shot = "--shot" in sys.argv
-    # --manual：仅生成脚本并以「分离」方式启动 Max，不轮询/不点弹窗/不杀进程，
-    # 全部交人工操作（截图、调试 MAXScript 报错等）。
-    manual = "--manual" in sys.argv
-    # --gen-only：只生成装配脚本并写出，绝不启动/轮询/杀 Max。用于「用户自己手动
-    # 在 Max 里 File▸Run Script」的工作流——助手只交付脚本路径，不做任何进程操作。
-    gen_only = "--gen-only" in sys.argv
-    # #137：装配完默认把 3ds Max 连同装好的场景留在屏幕上，用户可以直接转视角检查
-    # 蒙皮/骨盒。--quit 是回滚位（回到 #136 及以前的「跑完自己 quitMax 干净退出」）。
-    # 它和交互位是两件事：交互位一开就会弹 queryBox / messageBox，自动跑点不掉会挂死，
-    # 所以「留在屏幕上」绝不能靠打开 INTERACTIVE 来实现。
-    keep_open = "--quit" not in sys.argv
-    # 交互位：这一轮**有人坐在屏幕前**，所以脚本可以问、也绝不自己退出。
-    # 上面两个 flag 都算：--manual 是「跑完给人看现场」，--gen-only 更硬 —— 脚本要
-    # 在用户自己那个 Max 里跑，而 mmd2maxPrepareScene 的第一刀就是 `resetMaxFile #noPrompt`，
-    # 非交互写法会把他没存的场景清干净且一声不吭。自动跑（两个 flag 都没有）必须保持
-    # false：点弹窗的是 UIA 那几条白名单名字，任何额外模态框都会把 -U MAXScript 挡死。
+    manual, gen_only = args.manual, args.gen_only
+    keep_open = not args.quit
     interactive = manual or gen_only
     log(f"skin={skin} physics={physics} shot={shot} manual={manual} "
         f"gen_only={gen_only} keep_open={keep_open}")
@@ -1086,7 +1136,7 @@ def main() -> int:
         log("请在 3ds Max 菜单 File ▸ Run Script 载入该脚本，或在 MAXScript 监听器执行：")
         log(f'  fileIn @"{out_script}"')
         log("这一份按交互模式装好（MMD2MAX_INTERACTIVE=true）：场景里有东西会先问你要不要重置；"
-            "MMD2MAX_KEEPOPEN=true，跑完保留 Max 现场（--quit 才自己退出）。")
+            "MMD2MAX_KEEPOPEN=true，跑完保留 Max 现场。")
         return 0
 
     max_exe = find_max_exe()
@@ -1102,14 +1152,14 @@ def main() -> int:
             f"{found_year} 的差异未经确认，结果不能当基线。")
 
     if manual:
-        # 用 cmd /c start 把 Max 完全分离启动：即便本 Python 进程退出，Max
-        # 也不会被 Bash 后台任务拆掉，全部交给人工。脚本保留不删除。
-        launch_cmd = f'cmd /c start "" "{max_exe}" -U MAXScript "{out_script}"'
+        # 文件路径直接交给系统，避免 cmd 将项目名中的 % 或 & 当作命令行语法。
         try:
-            subprocess.Popen(launch_cmd, shell=True)
-            log(f"已分离启动 Max（手动模式）：{launch_cmd}")
-        except Exception as error:  # noqa: BLE001
+            proc = subprocess.Popen([str(max_exe), "-U", "MAXScript", str(out_script)],
+                                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+            log(f"已分离启动 Max（手动模式）pid={proc.pid}")
+        except OSError as error:
             log(f"启动 Max 失败：{error}")
+            return 2
         log(f"Max 现已独立运行，脚本保留于：{out_script}")
         log("请手动在 Max 中查看 / 截图 / 调试；如需重跑脚本，可在 MAXScript 监听器执行：")
         log(f'  fileIn @"{out_script}"')
@@ -1139,16 +1189,28 @@ def main() -> int:
             f"请关掉还开着的 3ds Max 再重跑。")
         return 2
 
-    # 清理可能残留的旧启动脚本，避免下次 Max 启动误执行
+    # 不删除用户的启动脚本。旧版本留下的自动化入口会早于本次 -U 执行。
     for startup in max_startup_dirs(max_exe):
-        try:
-            (startup / "mmd2max_objrun.ms").unlink(missing_ok=True)
-        except OSError:  # 允许失败：清理陈旧启动脚本失败不该拖停一轮正常装配
-            pass
+        old_script = startup / "mmd2max_objrun.ms"
+        if old_script.is_file():
+            log(f"检测到旧版自动启动脚本，请先移出启动目录再重试：{old_script}")
+            return 2
 
     # 通过 -U MAXScript 让 Max 启动后自动执行装配脚本
     # （UI/视口已就绪，适合截图；不依赖启动目录的时序猜测）
-    proc = subprocess.Popen([str(max_exe), "-U", "MAXScript", str(out_script)])
+    # 只在本次子进程传入。用户事后用 fileIn 重放脚本时不允许自动关闭场景。
+    opts = {"env": dict(os.environ, MMD2MAX_AUTO_CFG=str(base / CFG_NAME))}
+    if not keep_open and sys.platform == "win32":
+        # 自动验收使用独立进程，避免在编辑中的 Max 窗口前弹出新工程。
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        opts["startupinfo"] = startup
+    try:
+        proc = subprocess.Popen([str(max_exe), "-U", "MAXScript", str(out_script)], **opts)
+    except OSError as error:
+        log(f"启动 Max 失败：{error}")
+        return 2
     log(f"3dsmax pid={proc.pid}（-U MAXScript 执行 {out_script}）")
 
     # 报错弹窗截图统一存到 <base>/shots，便于 ViewImage 自行读取错误文本
@@ -1180,7 +1242,7 @@ def main() -> int:
             # 脚本已经在跑（标记都出来了）就不可能再冒启动对话框，直接不查。
             ticks += 1
             if marker_seen_at is None and ticks % STARTUP_DIALOG_EVERY == 1:
-                handle_startup_dialog()
+                handle_startup_dialog(proc.pid)
             size = logfile.stat().st_size if logfile.is_file() else -1
             if size != last_size:
                 last_size = size
@@ -1209,7 +1271,7 @@ def main() -> int:
                         log("3ds Max 提前退出（KEEPOPEN=true 下不该发生）；进入收尾判产物")
                         break
                 elif proc.poll() is not None:
-                    log("3ds Max 已正常退出（崩溃计数未被污染）")
+                    log(f"3ds Max 已退出，退出码 {proc.returncode}")
                     break
                 if time.time() - marker_seen_at > GRACEFUL_EXIT_SECONDS:
                     log(f"标记出现后 {GRACEFUL_EXIT_SECONDS}s 仍未收尾，进入收尾")
@@ -1234,10 +1296,10 @@ def main() -> int:
         if dialog_seen and not marker.is_file():
             log(f"警告：装配过程中出现 MAXScript 报错对话框，截图：{dialog_path}")
     finally:
-        stay = max_should_stay_open(keep_open, dialog_seen)
+        protected_scene = "MMD2MAX_SCENE_IN_USE" in (failure_note(error_file, cfg_error) or "")
+        stay = protected_scene or max_should_stay_open(keep_open, dialog_seen)
         if keep_open and not dialog_seen:
-            # 现场留在 Max 里，脚本也留着：用户改完参数可以直接在 MAXScript 监听器重跑。
-            log(f"装配脚本保留于 {out_script}（现场在 Max 里，可直接 fileIn 重跑）")
+            log(f"装配脚本保留于 {out_script}。如需手动重跑，请用 --gen-only 生成交互脚本。")
         else:
             try:
                 out_script.unlink(missing_ok=True)
@@ -1246,6 +1308,8 @@ def main() -> int:
         if dialog_seen:
             # 保留 Max 与报错弹窗现场：不杀进程，方便人工查看/截图
             log(f"Max 现场保留未杀：报错弹窗截图见 {dialog_path}（如需结束请手动关闭 3ds Max）。")
+        elif protected_scene:
+            log("自动装配检测到已有场景，保留 Max，不会重置或强制退出。")
         elif stay:
             # #137 的核心：脚本不 quitMax，上层就不能再等 180 秒再 taskkill /F ——
             # 那一下正好把用户要看的场景强杀掉，还污染 Max 的干净关闭计数。

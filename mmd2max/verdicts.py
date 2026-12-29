@@ -79,6 +79,7 @@ from mmd2max import passes, semantic
 from mmd2max.targets import (
     DIR_TOL_DEG,
     GAP_TOL_CM,
+    HINGE_TOL_DEG,
     SEGMENT_TOL_CM,
     TOE_TOL_CM,
     GROUND_TOL_CM,
@@ -1006,13 +1007,13 @@ SHOT_H_AXIS: dict[str, str] = {
 
 
 def shot_fill_rows(chest_bone: tuple[tuple, tuple] | None = None,
-                   neck_bone: tuple[tuple, tuple] | None = None) -> list[tuple[str, ...]]:
+                   neck_bone: tuple[tuple, tuple] | None = None, *,
+                   when: str = "if_present") -> list[tuple[str, ...]]:
     """截图段的规格行：每张图 填充率 + 裁骨数 + 去重色数 + 最大同类占比，四条聚合计数，
     加两张特写的「罩得住」判据。
 
-    `when` 全是 `if_present`：截图段只在 `MMD2MAX_SHOT` 打开时跑，而且它排在保存与成功
-    标记之后 —— 那段坏了不该把已经落盘的 .max 判成失败，但它一旦跑了，行数与填充率
-    就必须按上面这两份名单对账（少一张图 = 少一行读数，靠 `tags` 那条 gate 响）。
+    开启截图后，逐图读数、取景框和汇总都必须报齐。即使某段整批漏报，
+    也不能用其它段的汇总数代替。关闭截图时允许整段缺席。
 
     `chest_bone` / `neck_bone` 是导出侧量出来的 subject 端点极值 `((x,y,z)min, (x,y,z)max)`，
     None = 这具模型认不出那几根骨。
@@ -1020,17 +1021,13 @@ def shot_fill_rows(chest_bone: tuple[tuple, tuple] | None = None,
     rows: list[tuple[str, ...]] = []
     for tag in SHOT_TAGS:
         floor = SHOT_MIN_FILL_PCT if tag in SHOT_TIGHT_TAGS else SHOT_MIN_FILL_FLOOR
-        rows.append(row("shot_rb", "fill_pct", tag, floor, 0, "min",
-                        when="if_present"))
+        rows.append(row("shot_rb", "fill_pct", tag, floor, 0, "min", when=when))
     for tag in SHOT_TAGS:
         if tag in SHOT_SCENE_TAGS:
-            rows.append(row("shot_rb", "clip_hidden", tag, 0, 0, "max",
-                            when="if_present"))
+            rows.append(row("shot_rb", "clip_hidden", tag, 0, 0, "max", when=when))
         else:
-            rows.append(row("shot_rb", "clip_hidden", tag, 1, 0, "min",
-                            when="if_present"))
-    rows.append(row("shot_rb", "tags", GLOBAL, len(SHOT_TAGS), 0, "gate",
-                    when="if_present"))
+            rows.append(row("shot_rb", "clip_hidden", tag, 1, 0, "min", when=when))
+    rows.append(row("shot_rb", "tags", GLOBAL, len(SHOT_TAGS), 0, "gate", when=when))
     # 裁骨的分母（场景里有几根「骨」）。这一行是 report 不是 gate：拿它当闸就是猜
     # 「Biped 到底建了几根节点」，而那个数没有独立的真值源。它的用处是让 clip_hidden 能被
     # 读对 —— round39 实测 foot_top 藏掉 268 根，268 恰好等于附属骨总数，没有分母的话
@@ -1039,31 +1036,29 @@ def shot_fill_rows(chest_bone: tuple[tuple, tuple] | None = None,
     # round41 起 .ms 在这一格写的不再是一个数，而是逐类计数（objects 总数 + 每类几个 +
     # 认定为骨几个）：round40 证明光有分母只能说「认少了 53 根」，说不出**漏的是哪一类**，
     # 而那才是这一轮真正卡住的地方。report 行没有 expected，装得下这句话，不用新开支。
-    rows.append(row("shot_rb", "clip_bones_total", GLOBAL, None, 0, "report",
-                    when="if_present"))
-    rows.append(row("shot_rb", "projection_fail", GLOBAL, 0, 0, "gate",
-                    when="if_present"))
+    rows.append(row("shot_rb", "clip_bones_total", GLOBAL, None, 0, "report", when=when))
+    rows.append(row("shot_rb", "projection_fail", GLOBAL, 0, 0, "gate", when=when))
     # ---- 内容闸（#115）：每张两行 + 一条「采样到底跑了几张」的聚合 ----
-    # 逐张那 42 行的 `when` 是 if_present，单靠它们防不住「采样代码一次都没被调到」：
-    # 没有行 = 合法缺席 = 全绿。所以配一条 gate —— 与上面 tags / projection_fail 同一套路。
+    # 逐图采样与整批采样数一起核对，避免少一张、重复一张而总数凑巧符合。
     # 用 row 而不是 _lock：「不是一张纯色图」与模型无关，是这一段的结构性要求，
     # 换一具模型不会让纯黑的图变成可以接受。
     for tag in SHOT_TAGS:
         rows.append(row("shot_rb", "distinct_colors", tag,
-                        SHOT_MIN_DISTINCT_COLORS, 0, "min", when="if_present"))
+                        SHOT_MIN_DISTINCT_COLORS, 0, "min", when=when))
     for tag in SHOT_TAGS:
         rows.append(row("shot_rb", "dominant_pct", tag,
-                        SHOT_MAX_DOMINANT_PCT, 0, "max", when="if_present"))
+                        SHOT_MAX_DOMINANT_PCT, 0, "max", when=when))
     rows.append(row("shot_rb", "pixel_sampled", GLOBAL, len(SHOT_TAGS), 0, "gate",
-                    when="if_present"))
+                    when=when))
     rulers = {"chest": chest_bone, "neck": neck_bone}
     for prefix in rulers:
-        rows.extend(box_rows(prefix, rulers[prefix]))
-    rows.extend(tight_box_rows(rulers))
+        rows.extend(box_rows(prefix, rulers[prefix], when=when))
+    rows.extend(tight_box_rows(rulers, when=when))
     return rows
 
 
-def box_rows(prefix: str, subject: tuple[tuple, tuple] | None) -> list[tuple[str, ...]]:
+def box_rows(prefix: str, subject: tuple[tuple, tuple] | None, *,
+             when: str = "if_present") -> list[tuple[str, ...]]:
     """一张特写：Max 这一轮**实际用的**取景框必须罩住量出来的 subject 极值，三轴各一对。
 
     两把尺分得很清：读数是 Max 拿去 zoom 的框角，期望是导出侧从骨坐标量出来的 subject。
@@ -1080,11 +1075,12 @@ def box_rows(prefix: str, subject: tuple[tuple, tuple] | None) -> list[tuple[str
                                   (f"{prefix}_box_hi", 1, "min")):
             expected = None if subject is None else subject[pick][i]
             rows.append(row("shot_rb", check, axis, expected, 0,
-                            kind if expected is not None else "report", when="if_present"))
+                            kind if expected is not None else "report", when=when))
     return rows
 
 
-def tight_box_rows(rulers: dict[str, tuple[tuple, tuple] | None]) -> list[tuple[str, ...]]:
+def tight_box_rows(rulers: dict[str, tuple[tuple, tuple] | None], *,
+                   when: str = "if_present") -> list[tuple[str, ...]]:
     """每张 tight 截图**收完之后真正拿去 zoom 的那条水平跨度**必须罩得住骨（#70 的另一半）。
 
     为什么上面那六行不够：#69 的收框是在 zoom 之前**朝框中心**砍水平跨度的，那六行读的是
@@ -1102,7 +1098,7 @@ def tight_box_rows(rulers: dict[str, tuple[tuple, tuple] | None]) -> list[tuple[
         for check, pick, kind in (("tight_h_lo", 0, "max"), ("tight_h_hi", 1, "min")):
             expected = None if subject is None else subject[pick][i]
             rows.append(row("shot_rb", check, tag, expected, 0,
-                            kind if expected is not None else "report", when="if_present"))
+                            kind if expected is not None else "report", when=when))
     return rows
 
 
@@ -1152,7 +1148,8 @@ def build_spec(*, model: str, config: str, vertex_count: int,
                skin_expect: SkinExpectation, widths: list[dict[str, str]],
                bones: list[dict[str, str]], biped_map: list[dict[str, str]],
                morph_count: int, physics: PhysicsExpectation | None,
-               skin: bool = True,
+               skin: bool = True, shot: bool = False,
+               bitmap_slots: int = 0, alpha_slots: int = 0,
                foot_reach: bool = True, rollback: bool = False,
                toe_ground: bool = False,
                chest_bone: tuple[tuple, tuple] | None = None,
@@ -1207,6 +1204,7 @@ def build_spec(*, model: str, config: str, vertex_count: int,
     `物理刚体代理：253（失败 1） 旋转失败=254` 与第 70/71 轮的
     `挂父后世界偏心=4 最大=94.6242` 当时全靠人读日志，这一段就是那段日志的闸化。
 
+    `shot` 来自 MMD2MAX_SHOT，控制整组截图读数及其完成标志是否必需。
     `chest_bone` / `neck_bone`（#70、#71）是导出侧量的**取景主体骨端点极值**
     `((x,y,z)min, (x,y,z)max)`，None = 这具模型认不出那组骨（胸：叫「胸 / bust」的骨；
     颈：映射到 `Bip001 Spine2 / Neck / Head` 的那三节）。它们是两组特写判据的尺：Max
@@ -1230,6 +1228,14 @@ def build_spec(*, model: str, config: str, vertex_count: int,
     # 落地态（#135）被搬 pivot 的那几根 Toe0 链：Foot -> Toe0。segment/foot_chain 对
     # 这几条链的读数在落地态是「用户选择的代价」而非缺陷，降 report（见下面两处分支）。
     toe_pairs = {pair(limb) for limb in foot_rows}
+
+    # 贴图找到并不代表材质在使用其透明度。独立核对导出文件和 Max 的实际连接数。
+    if not 0 <= alpha_slots <= bitmap_slots:
+        raise ValueError("导出元信息的透明通道数超出位图槽总数")
+    rows.append(row("material", "bitmap_slots", GLOBAL, bitmap_slots, 0, "min"))
+    rows.append(row("material", "alpha_bound", GLOBAL, alpha_slots, 0, "min"))
+    rows.append(row("material", "missing_files", GLOBAL, 0, 0, "gate"))
+    rows.append(row("material", "failed_slots", GLOBAL, 0, 0, "gate"))
 
     # ── 网格 ──────────────────────────────────────────────────────
     # 期望顶点数来自 weights.tsv 的数据行；Max 报的是**网格对象**上的顶点数。
@@ -1304,18 +1310,16 @@ def build_spec(*, model: str, config: str, vertex_count: int,
         rows.append(row("thigh_roll", "ankle_err_cm", subject, 0,
                         THIGH_ANKLE_TOL_CM, "gate"))
 
-    # ── 膝铰链轴修正（2026-11-10）：这一刀的四行自检读数 ──────────
-    # Max 侧 mmd2maxLegHingeFix 报「大腿局部 Z 对齐 bodyRight 后的 |点积|」
-    # 与「脚掌仍朝前」的复检值。它们只回答「这一刀有没有把腿带偏」，
-    # 不另设阈值（report）；但规格表里必须有行，否则会被判成 orphan。
-    # 无腿模型或自门控提前返回时两族读数可能整族缺席 ⇒ if_present。
-    # pass/ran/leg_hinge 由 passes.spec_rows 自动装成 always，不在这里重复。
+    # 退出 Figure 后，在垂直于腿轴的平面内量实际铰链方向与目标的夹角。
+    # 绝对点积不能区分正反方向。只对导出表声明的腿和脚逐侧要求终帧读数。
     for limb in leg_rows:
+        rows.append(row("leg_hinge", "angle_deg", limb["parent_target"],
+                        HINGE_TOL_DEG, 0, "max"))
         rows.append(row("leg_hinge", "z_dot_bodyRight", limb["parent_target"],
-                        None, None, "report", when="if_present"))
+                        None, None, "report"))
     for limb in foot_rows:
         rows.append(row("leg_hinge", "foot_forward", limb["parent_target"],
-                        None, None, "report", when="if_present"))
+                        None, None, "report"))
 
     # ── 脚趾复摆（#38）+ 接趾后复摆：主体 = mode=foot 的行 ────────
     # 复摆残差的上限就是 CFG 里的 MMD2MAX_TOETOL：同一个数在两侧各写一遍的日子
@@ -1604,7 +1608,8 @@ def build_spec(*, model: str, config: str, vertex_count: int,
         rows.append(row("bone_rb", check, GLOBAL, None, None, "report"))
 
     # ── 截图取景（#69、#70、#71）：特写够不够特写、框里有没有那几根骨 ──
-    rows.extend(shot_fill_rows(chest_bone, neck_bone))
+    when_shot = "always" if shot else "if_present"
+    rows.extend(shot_fill_rows(chest_bone, neck_bone, when=when_shot))
 
     # ── 蒙皮（--no-skin 时整段跳过）──────────────────────────────
     when = "always" if skin else "if_present"
@@ -1665,11 +1670,12 @@ def build_spec(*, model: str, config: str, vertex_count: int,
         rows.append(row("skin_rb", "links", subject, count, 0, "gate", when=when))
 
     # ── 表情通道（#24/#25：容量 ≠ 已用，必须逐条回读名字与目标）──
-    # 表情表为空（CFG 允许 MMD2MAX_MORPHS 空）时整段跳过 → if_present。
+    # 有导出的顶点表情时，必须同时有建通道记录和全部四项读数。
     # 通道容量故意不设判据：WM3_NumberOfChannels 是「已分配」，报它等于给自己打分。
+    when_morph = "always" if morph_count > 0 else "if_present"
     for check in ("blocks", "built", "with_target", "with_name"):
         rows.append(row("morpher", check, GLOBAL, morph_count, 0, "gate",
-                        when="if_present"))
+                        when=when_morph))
 
     # ── 物理代理与关节标记（#122）：这几行就是那句日志汇总的闸化 ──
     # `mmd2maxBuildPhysics` 末尾一直有一整串计数（created / rigidFail / rotFail /
@@ -1720,9 +1726,10 @@ def build_spec(*, model: str, config: str, vertex_count: int,
     # 整块放大；physics.tsv 的 size 是绝对长度，父骨一带缩放代理就变形，而其余三把位置闸
     # （off_center / world_failed / after_failed）只看形心在不在 PMX 那个点上，一根都
     # 抓不到「整块大一倍」，世界盒并集那一行又只进日志 —— 这条轴上只有这一把尺。
-    when_phys = "always" if physics is not None else "if_present"
-    # 没给 physics 文件 ⇒ 整段不跑：期望 0 根，同时退成 if_present（合法缺席）。
+    # 空物理表只含表头。Max 会进入 physics_build，读取后发现没有记录即返回，
+    # 此时仅有 ran 行。关闭物理时连 ran 都允许缺席。
     want = physics if physics is not None else PhysicsExpectation(0, 0, 0, 0, 0)
+    when_phys = "always" if want.rigid_rows or want.joint_rows else "if_present"
     for check, expected in (("rigid_created", str(want.rigid_rows)),
                             ("rigid_parented", str(want.parented_rows)),
                             ("rigid_parent_named", str(want.named_rows)),
@@ -1784,11 +1791,9 @@ def build_spec(*, model: str, config: str, vertex_count: int,
         # 那行 always 的 gate 负责响，而不是靠把这一行也提成 always。
         "rollback_selftest": "always" if rollback else "if_present",
         "foot_reach_guard": "always" if (rollback and foot_reach) else "if_present",
-        "morpher_build": "always" if morph_count > 0 else "if_present",
-        # 物理段（#122）：装配侧知道「这一轮有没有 physics 表」，所以 `pass/ran/physics_build`
-        # 与上面那 17 行走的是同一条 when —— 不许出现「ran 是 always、读数却全空」或反过来
-        # 「读数 always、ran 允许缺席」，那两种都是把同一段代码的两种说法装进一张表。
-        "physics_build": when_phys,
+        "morpher_build": when_morph,
+        "physics_build": "always" if physics is not None else "if_present",
+        "shot_capture": when_shot,
     }))
 
     return rows

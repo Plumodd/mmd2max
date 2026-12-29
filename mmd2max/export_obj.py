@@ -31,20 +31,39 @@
     （见 semantic.guide_bone_indices）。默认 True，保持历轮基线不变。
 
 用法: python -m mmd2max.export_obj <input.pmx> <outdir> [scale] [min_weight]
-      [humanoid|full] [accessory_parent] [--clavicle-trim N] [--drop-guides]
+      [humanoid|full] [accessory_parent] [--clavicle-trim N] [--drop-guides] [--no-skin-enhance]
 """
 from __future__ import annotations
 
+import json
 import math
 import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
 from mmd2max.pmx import PMXError, load_pmx
 from mmd2max import semantic
+from mmd2max.attachment import accessory_parent_column as _accessory_parent_column
+from mmd2max.accessory_geometry import refine_accessory_tails
+from mmd2max.twist import twist_plan, apply_twist_geometry, append_twist_columns
+from mmd2max.rigid_accessories import rigidify_accessories
+from mmd2max.sleeve_weights import relax_sleeve_weights
+from mmd2max.hand_weights import relax_knuckle_weights
+from mmd2max.knee_weights import knee_weight_updates
+from mmd2max.knee_driver import knee_drivers, append_knee_columns
+from mmd2max.knee_profile import knee_profile_updates
+from mmd2max.knee_contact import knee_pose_lines, HEADER as KNEE_HEADER
+from mmd2max.source_audit import audit_source
+from mmd2max.texture_audit import audit_textures
+from mmd2max.wrist_weights import wrist_weight_updates
+from mmd2max.skeleton_index import first_kept_descendants, nearest_kept_indices
+from mmd2max.toe_sections import toe_sections as _toe_sections
+from mmd2max.toe_guard import toe_split_exclusions
+from mmd2max.joint_blend import joint_blend_weights
 from mmd2max.coords import (convert_vec, max_delta as coords_max_delta, obj_delta as coords_obj_delta,
                             obj_vec, rigid_rotation_max)
 
@@ -197,12 +216,13 @@ def _relocate_toe_joints(heads, tails, biped_mapping, old_to_new,
 
 
 def _split_toe_weights(deform, positions, scale, heads, parents,
-                       biped_mapping, old_to_new, band: float = TOE_SPLIT_BAND):
+                       biped_mapping, old_to_new, band: float = TOE_SPLIT_BAND,
+                       *, blocked=()):
     """把脚尖网格顶点的权重从足首（Foot）分给趾骨（Toe0），返回 (deform, 说明列表)。
 
     只认「Biped 目标以 Toe0 结尾、其父骨目标以 Foot 结尾，且两侧前缀逐字相同
     （`Bip001 L ` vs `Bip001 L `）」这一种配对，其余骨一根不碰。下面三个条件任一
-    不满足（左右不配对 / 足轴短到量不出方向 / 源文件自己已给 Toe0 顶点）就整条跳过、
+    不满足（左右不配对 / 足轴短到量不出方向 / 已有成片的 Toe0 权重）就整条跳过、
     并在 notes 里写明白为什么跳过。权重总量守恒：只从足首那一项里按比例挪，
     别的骨的一项都不动，所以每顶点合计仍等于 1.0，不会给 Skin 制造需要再归一的顶点。
     """
@@ -263,6 +283,7 @@ def _split_toe_weights(deform, positions, scale, heads, parents,
             axis = [v / span for v in axis]
         moved = 0
         partial = 0
+        protected = 0
         for vi, weights in enumerate(deform):
             foot_w = 0.0
             for b, w in weights:
@@ -274,6 +295,9 @@ def _split_toe_weights(deform, positions, scale, heads, parents,
             along = sum((point[i] - toe_head[i]) * axis[i] for i in range(3))
             share = 0.5 + along / (2.0 * band_abs)
             if share <= 0.0:
+                continue
+            if vi in blocked:
+                protected += 1
                 continue
             if share > 1.0:
                 share = 1.0
@@ -291,6 +315,8 @@ def _split_toe_weights(deform, positions, scale, heads, parents,
             moved += 1
             if 0.0 < share < 1.0:
                 partial += 1
+        if protected:
+            notes.append(f"  {target} 分权保留 {protected} 个已有趾权重或独立小腿网格的顶点")
         if moved:
             notes.append(f"  脚尖改绑 {target}：从 {foot_target} 手里拿到 {moved} 个顶点"
                          f"（其中 {partial} 个在过渡带 = 足长 ±{band:.0%} 里混权重）")
@@ -398,7 +424,8 @@ def _drop_unreferenced(positions, normals, uvs, faces, deform):
 
 def _collect(pool, worker, payloads, total):
     results = [None] * total
-    for start, lines in pool.map(worker, payloads):
+    mapper = pool.map if pool is not None else map
+    for start, lines in mapper(worker, payloads):
         results[start:start + len(lines)] = lines
     return results
 
@@ -432,20 +459,23 @@ def build_bones(model, scale: float):
     return heads, tails, parents
 
 
-def _nearest_kept(model, old_to_new, kept_set, index):
-    """沿父链向上找最近的保留骨骼，返回其新序号（找不到返回 -1）。"""
+def _nearest_kept(model, old_to_new, kept_set, index, bone_redirect=None):
+    """找最近保留骨的新序号。遇到已合并的 D 骨，沿其标准骨走，不能跳回腰部。"""
     seen = set()
     current = index
     while current is not None and current >= 0 and current not in seen:
         if current in kept_set:
             return old_to_new[current]
         seen.add(current)
-        current = model.bones[current].parent_index
+        if bone_redirect and current in bone_redirect:
+            current = bone_redirect[current]
+        else:
+            current = model.bones[current].parent_index
     return -1
 
 
 def _build_skeleton_from_kept(model, scale: float, kept: list,
-                              biped_mapping: dict | None = None):
+                              biped_mapping: dict | None = None, bone_redirect=None):
     """从「保留的旧序号列表」构建导出骨架，返回
     (保留旧序号列表, 旧->新映射, 新父级列表, 头列表, 尾列表)。
 
@@ -453,12 +483,14 @@ def _build_skeleton_from_kept(model, scale: float, kept: list,
     PMX 的骨骼链里常插入扭转骨（右腕 -> 右腕捩 -> 右ひじ），若按「第一个保留后代」
     取 tail，UpperArm 的尾会落到「腕捩」（12.37）而不是肘（20.61），
     Max 端按 tail 当段长就会把上臂缩到只有真实长度的 60%，肘跑到模型外。
-    没有 Biped 映射的骨仍按「最近的保留后代」取尾。
+    没有 Biped 映射的骨按 kept 顺序中的首个保留后代取尾，再依据附属骨用途修正。
     """
     if not kept:
         raise ValueError("没有可保留的骨骼，无法构建骨架")
     old_to_new = {old: new for new, old in enumerate(kept)}
-    kept_set = set(kept)
+    raw_parents = [b.parent_index for b in model.bones]
+    descendants = first_kept_descendants(raw_parents, kept)
+    nearest = nearest_kept_indices(raw_parents, old_to_new, bone_redirect)
     heads_full, tails_full, _ = build_bones(model, scale)
 
     # Biped 链：目标节点名 -> 该节点的子节点名；以及 Biped 目标名 -> 原始骨序号
@@ -480,22 +512,9 @@ def _build_skeleton_from_kept(model, scale: float, kept: list,
                 next_target = chain_child.get(target)
                 if next_target:
                     child = target_to_old.get(next_target)
-        # 2) 兜底：最近的保留后代（保持骨骼链方向正确）
+        # 2) 从原始层级的子树索引查询，避免为每个候选反复遍历父链。
         if child is None:
-            for cand in kept:
-                if cand == old:
-                    continue
-                node = cand
-                seen = set()
-                while node is not None and node >= 0 and node not in seen:
-                    parent = model.bones[node].parent_index
-                    if parent == old:
-                        child = cand
-                        break
-                    seen.add(node)
-                    node = parent
-                if child is not None:
-                    break
+            child = descendants[old]
         if child is not None:
             tail = heads_full[child]
         else:
@@ -506,15 +525,14 @@ def _build_skeleton_from_kept(model, scale: float, kept: list,
             tail = (head[0], head[1], head[2] + _STUB_LEN_CM / 2.0)
         heads.append(head)
         tails.append(tail)
-        ancestor = _nearest_kept(model, old_to_new, kept_set,
-                                 model.bones[old].parent_index)
-        parents.append(ancestor if ancestor != -1 else -1)
+        parent = raw_parents[old]
+        parents.append(nearest[parent] if parent >= 0 else -1)
 
     return kept, old_to_new, parents, heads, tails
 
 
 def _humanoid_skeleton(model, scale: float, biped_mapping: dict | None = None,
-                       dropped: set | None = None):
+                       dropped: set | None = None, bone_redirect=None):
     """只保留标准人形骨骼，返回 (保留的旧序号列表, 旧->新映射, 新父级列表, 头列表, 尾列表)。
 
     使用 semantic.humanoid_kept_indices 做匹配（名称 / 英文名 / 别名 / 左右变体），
@@ -529,14 +547,17 @@ def _humanoid_skeleton(model, scale: float, biped_mapping: dict | None = None,
     if conflicts:
         raise PMXError("humanoid_only 存在语义冲突（多个骨骼映射到同一语义 ID）："
                       + "、".join(conflicts))
+    if biped_mapping:
+        # 纯 Biped 模式不创建捩骨驱动。全亲、双目和捩骨不能成为静止的插入节点。
+        kept = [i for i in kept if biped_mapping.get(i)]
     if dropped:
         kept = [i for i in kept if i not in dropped]
-    return _build_skeleton_from_kept(model, scale, kept, biped_mapping)
+    return _build_skeleton_from_kept(model, scale, kept, biped_mapping, bone_redirect)
 
 
 def _useful_skeleton(model, scale: float, roles: dict,
                      biped_mapping: dict | None = None,
-                     dropped: set | None = None):
+                     dropped: set | None = None, bone_redirect=None):
     """保留 role=='skeleton' 的骨骼（人形骨 + D 骨 + 扭转骨 + 头发/裙摆附属骨），
     丢弃 control（IK / 物理哑骨 / 调试辅助）与 morph（表情骨）骨骼。
 
@@ -545,7 +566,7 @@ def _useful_skeleton(model, scale: float, roles: dict,
     """
     kept = [i for i, _b in enumerate(model.bones)
             if roles.get(i) == "skeleton" and (not dropped or i not in dropped)]
-    return _build_skeleton_from_kept(model, scale, kept, biped_mapping)
+    return _build_skeleton_from_kept(model, scale, kept, biped_mapping, bone_redirect)
 
 
 def _redirect_bone_pairs(deform, redirect: dict):
@@ -568,7 +589,7 @@ def _redirect_bone_pairs(deform, redirect: dict):
 
 
 def _remap_humanoid(deform, positions, model, kept_set, old_to_new, new_heads,
-                    scale: float):
+                    scale: float, bone_redirect=None):
     """把非人形骨的权重归并到最近保留祖先；无法映射时按空间最近标准骨兜底。
 
     绝不产生空权重顶点（审查项 P0#2）。
@@ -577,17 +598,15 @@ def _remap_humanoid(deform, positions, model, kept_set, old_to_new, new_heads,
     scale 才能比较。早期版本传 1.0，导致比较的两边差 12.5 倍（scale=0.08 时），
     空间最近骨会选错——默认走不到这里，属于潜伏 bug。
     """
+    nearest = nearest_kept_indices([b.parent_index for b in model.bones], old_to_new, bone_redirect)
     remapped = []
     for vi, weights in enumerate(deform):
         merged: dict = {}
         for b, w in weights:
-            # 注意：_nearest_kept 返回的已经是「新序号」，不能再经 old_to_new 二次映射
-            # （早期版本在此双重映射，导致非人形骨权重触发 KeyError）。
-            if b in old_to_new:
-                new_index = old_to_new[b]
-            else:
-                new_index = _nearest_kept(model, old_to_new, kept_set, b)
-            if new_index is None or new_index < 0:
+            if not 0 <= b < len(nearest):
+                raise PMXError(f"顶点 {vi} 的原始骨骼序号 {b} 越界")
+            new_index = nearest[b]
+            if new_index < 0 or w <= 0:
                 continue
             merged[new_index] = merged.get(new_index, 0.0) + w
         if not merged:
@@ -678,48 +697,64 @@ def _trim_clavicle_weights(deform, positions, scale, biped_mapping,
     return out, [note]
 
 
-def _prune_weights(deform, skin_flag, new_parent):
-    """min_weight 剪枝：丢弃 skin_flag==0 的骨骼权重，并把被丢弃骨骼的权重
+def _skin_totals(deform, bone_count):
+    """按与最终 TSV 相同的精度识别有效 Skin 槽。只在必要时复制权重表。"""
+    totals = [0.0] * bone_count
+    out = deform
+    for vi, weights in enumerate(deform):
+        tiny = False
+        for bone, weight in weights:
+            if not 0 <= bone < bone_count or not math.isfinite(weight) or weight < 0:
+                raise PMXError(f"顶点 {vi} 含无效骨骼或权重 {bone} / {weight}")
+            if weight <= 0.0000005:
+                tiny = True
+        if tiny:
+            if out is deform:
+                out = list(deform)
+            kept = [(b, w) for b, w in weights if round(w, 6) > 0]
+            total = sum(w for _, w in kept)
+            weights = out[vi] = [(b, w / total) for b, w in kept]
+        if not weights:
+            raise PMXError(f"顶点 {vi} 没有可写入 Max 的权重")
+        for bone, weight in weights:
+            totals[bone] += weight
+    return out, totals
 
-    归并到最近的「参与蒙皮」祖先；若仍为空则兜底到任意参与蒙皮的骨骼，
-    保证不出现空权重顶点（审查项 P0#1 / P0#2）。
 
-    重要：此时 deform / skin_flag / new_parent 全部是「导出后的新序号」空间。
-    早期版本在这里用 model.bones[cur].parent_index（原始 PMX 序号空间）查祖先，
-    两套序号混用会走到完全无关的骨上——min_weight>0 时才会触发，属潜伏 bug。
+def _prune_weights(deform, skin_flag, new_parent, *, positions=None, heads=None, scale=1.0):
+    """按分量剪枝。每个被剔除的影响都归到最近的有效祖先，最后按点归一化。
+
+    所有索引均为导出序号。整条链都被剪且没有别的有效影响时，按空间选择
+    最近的可用骨骼，防止独立附件被绑到列表里碰巧排在最前的骨骼。
     """
+    active = {i: i for i, enabled in enumerate(skin_flag) if enabled}
+    if not active:
+        raise PMXError("最小权重阈值过高，剪枝后没有有效骨骼，请降低阈值")
+    nearest = nearest_kept_indices(new_parent, active)
     remapped = []
-    fallback = next((i for i, f in enumerate(skin_flag) if f == 1), None)
-    for weights in deform:
+    for vi, weights in enumerate(deform):
         merged: dict = {}
         for b, w in weights:
-            if 0 <= b < len(skin_flag) and skin_flag[b] == 1:
-                merged[b] = merged.get(b, 0.0) + w
+            if not 0 <= b < len(nearest):
+                raise PMXError(f"顶点 {vi} 的导出骨骼序号 {b} 越界")
+            target = nearest[b]
+            if target >= 0 and w > 0:
+                merged[target] = merged.get(target, 0.0) + w
         if not merged:
-            for b, w in weights:
-                cur = b
-                seen = set()
-                tgt = None
-                while cur is not None and cur >= 0 and cur not in seen:
-                    if 0 <= cur < len(skin_flag) and skin_flag[cur] == 1:
-                        tgt = cur
-                        break
-                    seen.add(cur)
-                    if cur >= len(new_parent):
-                        break
-                    cur = new_parent[cur]
-                if tgt is not None:
-                    merged[tgt] = merged.get(tgt, 0.0) + w
-        if not merged:
-            if fallback is None:
-                raise PMXError("min_weight 剪枝后某顶点无任何有效骨骼")
-            merged[fallback] = 1.0
+            if len(active) == 1:
+                target = next(iter(active))
+            elif positions is not None and heads is not None:
+                point = convert_vec(positions[vi], scale)
+                target = min(active, key=lambda i: math.dist(point, heads[i]))
+            else:
+                raise PMXError(f"剪枝后顶点 {vi} 没有可用祖先，缺少空间匹配数据")
+            merged[target] = 1.0
         total = sum(merged.values())
         remapped.append([(k, w / total) for k, w in merged.items()])
     return remapped
 
 
-def _to_new_skeleton(model, old_to_new, kept_set, bone_index: int):
+def _to_new_skeleton(model, old_to_new, kept_set, bone_index: int, bone_redirect=None):
     """把「原始 PMX 骨序号」（如刚体引用的骨）换算成导出后的新序号。
 
     若该骨被保留则直查 old_to_new；否则沿父链向上找最近的保留骨（权重归并同款逻辑）。
@@ -729,7 +764,7 @@ def _to_new_skeleton(model, old_to_new, kept_set, bone_index: int):
         return -1
     if bone_index in old_to_new:
         return old_to_new[bone_index]
-    return _nearest_kept(model, old_to_new, kept_set, bone_index)
+    return _nearest_kept(model, old_to_new, kept_set, bone_index, bone_redirect)
 
 
 MAX_MORPH_CHANNELS = 100      # 3ds Max 的 Morpher 修改器只有 0..99 共 100 个通道
@@ -760,17 +795,19 @@ def _morph_rows(model, scale: float, vert_remap=None):
             lines.append(f"MORPH\t{mi}\t{m.name}\t{m.name_en}\t{m.panel}\t"
                          f"{m.morph_type}\tSKIP")
             continue
-        if count >= MAX_MORPH_CHANNELS:
-            lines.append(f"MORPH\t{mi}\t{m.name}\t{m.name_en}\t{m.panel}\t"
-                         f"{m.morph_type}\tCHANNEL_FULL")
-            continue
-        count += 1
         # 先按 remap 过一遍，好让表头的条数 = 下面真实写出的 V 行数
         # （Max 端只把第 7 列当哨兵、按行读取，但数字对不上会让人以为丢了表情）。
         items = m.items
         if vert_remap is not None:
             items = [(vert_remap[v], o) for v, o in items
                      if 0 <= v < len(vert_remap) and vert_remap[v] >= 0]
+        # 整条表情被紧凑化移除时不能占用 Max 的 100 个通道。
+        if not items or count >= MAX_MORPH_CHANNELS:
+            flag = "SKIP" if not items else "CHANNEL_FULL"
+            lines.append(f"MORPH\t{mi}\t{m.name}\t{m.name_en}\t{m.panel}\t"
+                         f"{m.morph_type}\t{flag}")
+            continue
+        count += 1
         lines.append(f"MORPH\t{mi}\t{m.name}\t{m.name_en}\t{m.panel}\t"
                      f"{m.morph_type}\t{len(items)}")
         for vidx, offset in items:
@@ -1221,6 +1258,23 @@ def _chest_band(bone_names, bone_names_en, heads, tails, positions, scale):
     return _framing_band(pts, _mesh_height(positions, scale))
 
 
+def _shoulder_band(heads, biped_mapping, old_to_new, positions, scale):
+    """无独立胸部骨时按上段脊柱、颈根、双肩取景，避免长披风和帽子拉偏画面。"""
+    by_target = {name: heads[old_to_new[old]] for old, name in biped_mapping.items()
+                 if old in old_to_new}
+    spines = [by_target[t] for t in CENTER_NODE_ORDER[1:4] if t in by_target]
+    neck = by_target.get("Bip001 Neck")
+    if not spines or neck is None:
+        return None
+    pts = [spines[-1], neck]
+    for side in ("L", "R"):
+        for part in ("Clavicle", "UpperArm"):
+            pos = by_target.get(f"Bip001 {side} {part}")
+            if pos is not None:
+                pts.append(pos)
+    return _framing_band(pts, _mesh_height(positions, scale))
+
+
 def _neck_band(heads, tails, biped_mapping, old_to_new, positions, scale):
     """颈部特写该框的那块空间：颈链三节（`NECK_TARGETS`）的 head/tail 全进极值。
 
@@ -1281,6 +1335,74 @@ def _unit(v):
     if length < 1e-12:
         return (0.0, 0.0, 1.0)
     return (v[0] / length, v[1] / length, v[2] / length)
+
+
+def _neck_warning(heads, biped_mapping, old_to_new):
+    """提示缺失或倒置的颈根。没有可靠来源时不猜位置，不挪头骨或吞掉原始权重。"""
+    points = {target: heads[old_to_new[old]] for old, target in biped_mapping.items()
+              if old in old_to_new and target in CENTER_NODE_ORDER}
+    top = next((points[t] for t in reversed(CENTER_NODE_ORDER)
+                if t.startswith("Bip001 Spine") and t in points), None)
+    head = points.get("Bip001 Head")
+    neck = points.get("Bip001 Neck")
+    if top is None or head is None:
+        return None
+    if neck is None:
+        return "未匹配到颈骨。Biped 仍会创建一节颈，请检查颈根位置和转头时衣领的变形。"
+    if head[2] - neck[2] <= _DEGENERATE_EPS_CM or neck[2] - top[2] <= _DEGENERATE_EPS_CM:
+        return "胸、颈、头的关节高度重合或倒置。请检查颈骨与头骨的命名、位置和父级。"
+    return None
+
+
+def _align_pelvis(heads, tails, biped_mapping, old_to_new):
+    """Pelvis 与 Max 的 COM 闭环统一以两髋中点为枢轴，避免方向继续绕旧腰点计算。"""
+    ids = {target: old_to_new[old] for old, target in biped_mapping.items()
+           if old in old_to_new}
+    if not all(key in ids for key in ("Bip001 Pelvis", "Bip001 Spine",
+                                       "Bip001 L Thigh", "Bip001 R Thigh")):
+        return
+    left = heads[ids["Bip001 L Thigh"]]
+    right = heads[ids["Bip001 R Thigh"]]
+    center = tuple((a + b) * 0.5 for a, b in zip(left, right))
+    if math.dist(left, right) <= _DEGENERATE_EPS_CM:
+        return
+    if heads[ids["Bip001 Spine"]][2] <= center[2] + _DEGENERATE_EPS_CM:
+        return
+    if "Bip001" in ids and tails[ids["Bip001"]] == heads[ids["Bip001 Pelvis"]]:
+        tails[ids["Bip001"]] = center
+    heads[ids["Bip001 Pelvis"]] = center
+    # 原下半身和上半身可能同点，移动枢轴后同步刷新前面跳过的零长尾。
+    if tails:
+        tails[ids["Bip001 Pelvis"]] = heads[ids["Bip001 Spine"]]
+
+
+def _align_torso_tails(model, heads, tails, biped_mapping, old_to_new, scale):
+    """颈根调整后按真实中轴的相邻关节重算尾点，避开眼睛、肩、发片等分支。"""
+    ids = {target: old_to_new[old] for old, target in biped_mapping.items()
+           if old in old_to_new and target in CENTER_NODE_ORDER}
+    chain = [ids[t] for t in CENTER_NODE_ORDER if t in ids]
+    for parent, child in zip(chain, chain[1:]):
+        if math.dist(heads[parent], heads[child]) > _DEGENERATE_EPS_CM:
+            tails[parent] = heads[child]
+    head = ids.get("Bip001 Head")
+    neck = ids.get("Bip001 Neck")
+    if head is None:
+        return
+    old = next(i for i, k in old_to_new.items() if k == head)
+    bone = model.bones[old]
+    if 0 <= bone.tail_index < len(model.bones):
+        tip = convert_vec(model.bones[bone.tail_index].position, scale)
+        dx, dy, dz = (b - a for a, b in zip(heads[head], tip))
+    else:
+        dx, dy, dz = convert_vec(bone.tail_offset, scale)
+    neck_len = math.dist(heads[neck], heads[head]) if neck is not None else 0.0
+    # 可信的原始向上尾点优先。眼睛、头饰等任意子节点不能代表头骨终点。
+    if dz > _DEGENERATE_EPS_CM and math.hypot(dx, dy) <= 0.35 * dz and (
+            neck_len < _DEGENERATE_EPS_CM or 0.5 * neck_len <= dz <= 3.0 * neck_len):
+        tails[head] = tuple(a + b for a, b in zip(heads[head], (dx, dy, dz)))
+    else:
+        height = 1.5 * neck_len if neck_len > _DEGENERATE_EPS_CM else _STUB_LEN_CM
+        tails[head] = (heads[head][0], heads[head][1], heads[head][2] + height)
 
 
 def _neck_axis_y(positions, scale: float, neck, band: float = 3.0):
@@ -1376,7 +1498,7 @@ _DEGENERATE_EPS_CM = 0.05   # 首尾距离小于这条 = 零长度骨（导出�
 _STUB_LEN_CM = 0.8          # 占位尾：往 +z 撑多长（导出厘米）
 
 
-def _bone_radius(positions, scale: float, ph, ch):
+def _bone_radius(positions, scale: float, ph, ch, *, own_vertices=False):
     """估计某段骨骼周围网格的「半径」（顶点到轴线垂距的中位数）。
 
     用途：Biped 默认手脚很粗，直接套在 MMD 网格上会明显大一圈
@@ -1411,131 +1533,192 @@ def _bone_radius(positions, scale: float, ph, ch):
     if len(samples) < 6:
         return None
     samples.sort()
-    # 取 30 分位而不是中位数：骨骼通常略偏表面一侧，中位数会偏粗
-    return samples[int(len(samples) * 0.3)]
+    # 只取本骨主控的点时，用中位数估计半径。无权重可用时沿用全网格的
+    # 30 分位，减小邻指和衣袖混入造成的偏差。
+    return samples[int(len(samples) * (0.5 if own_vertices else 0.3))]
 
 
-def _palm_span(positions, scale: float, deform, hand_index: int,
-               heads: list, target_to_new: dict, side: str):
-    """沿「腕 → 五指根重心」轴量手掌网格的真实跨度（导出厘米）。
+def _hand_indices(biped_mapping, old_to_new):
+    result = {}
+    for old, target in (biped_mapping or {}).items():
+        if target and old in old_to_new and (" Finger" in target or target.endswith(" Hand")):
+            result.setdefault(target, old_to_new[old])
+    return result
 
-    Biped 的 Hand 链接默认是按身高给的桨形盒：林尼实测最终场景里长轴盒跨度
-    10.24cm，而手掌网格沿掌轴只占 6.5cm —— 只缩横截面（旧行为）会把「手掌骨盒
-    比手掌大一圈」原样留下。这里拿**手掌骨自己占主导权重的顶点**在掌轴上的投影
-    取 5%~95% 分位，量的是网格而不是骨头，所以能直接和用户截图里的蓝圈对照。
 
-    量不到（手掌没有顶点 / 缺指根骨）时退回「腕 → 五指根重心」的骨几何距离：
-    那仍是有来历的数，不是猜的常量；但样本不足 30 个顶点时绝不拿分位数凑。
+def _palm_center(heads, indices, side):
+    """取掌骨远端的指根中心。拇指的腕掌关节贴近手腕，不在这一排。"""
+    # 压紧过指号的少指模型有可能没有拇指。仅两根时无法稳定确定掌轴，保留原尾。
+    roots = [heads[indices[name]] for i in range(1, 5)
+             if (name := f"Bip001 {side} Finger{i}") in indices]
+    if len(roots) < 2:
+        return None
+    return tuple(sum(pt[k] for pt in roots) / len(roots) for k in range(3))
+
+
+def _align_mirrored_knuckles(heads, parents, biped_mapping, old_to_new, positions, deform, scale):
+    """只在两手形状、权重、腕和后两节已镜像时，校正孤立的掌指关节偏差。
+
+    保留更贴近权重过渡区的原始关节，并把它镜像到另一侧。拇指与有意不对称的
+    手型保持原状。所有判断相对近节指骨长度，坐标使用 Max 世界厘米。
     """
-    if hand_index is None or not positions:
+    from collections import Counter
+
+    indices = _hand_indices(biped_mapping, old_to_new)
+    left_wrist, right_wrist = (indices.get(f"Bip001 {side} Hand") for side in "LR")
+    if left_wrist is None or right_wrist is None:
+        return []
+    twice_center = heads[left_wrist][0] + heads[right_wrist][0]
+
+    def mirror(pt):
+        return (twice_center - pt[0], pt[1], pt[2])
+
+    blend = {idx: [] for name, idx in indices.items()
+             if " Finger" in name and len(name.rsplit("Finger", 1)[1]) == 1}
+    for p, weights in zip(positions, deform):
+        for idx, w in weights:
+            if idx in blend and 0.1 < w < 0.9:
+                blend[idx].append((convert_vec(p, scale), w))
+
+    notes = []
+    for digit in range(1, 5):
+        targets = [f"Bip001 {side} Finger{digit}" for side in "LR"]
+        a, b = (indices.get(t) for t in targets)
+        if a is None or b is None or parents[a] != left_wrist or parents[b] != right_wrist:
+            continue
+        if any(t + suffix not in indices for t in targets for suffix in ("1", "2")):
+            continue
+        left, right = heads[a], mirror(heads[b])
+        mid = tuple((x + y) * 0.5 for x, y in zip(left, right))
+        joint = heads[indices[targets[0] + "1"]]
+        length = math.dist(mid, joint)
+        delta = math.dist(left, right)
+        if length <= _DEGENERATE_EPS_CM or not 0.05 * length < delta < 0.25 * length:
+            continue
+        # 仅沿指身的独立偏移。横向分指、异常弯曲和自定义手型不改。
+        along = abs(sum((left[k] - right[k]) * (joint[k] - mid[k]) for k in range(3))) / length
+        if along < 0.98 * delta:
+            continue
+        tol = 0.005 * length
+        anchors = [(left_wrist, right_wrist)] + [
+            (indices[targets[0] + suffix], indices[targets[1] + suffix]) for suffix in ("1", "2")]
+        if any(math.dist(heads[i], mirror(heads[j])) > tol for i, j in anchors):
+            continue
+
+        def cloud(idx, reflect):
+            samples = []
+            counts = Counter()
+            for p, weight in blend[idx]:
+                point = mirror(p) if reflect else p
+                if math.dist(point, mid) > 0.7 * length:
+                    continue
+                samples.append(point)
+                counts[tuple(round(v / tol) for v in point) + (round(weight, 3),)] += 1
+            return samples, counts
+
+        lpts, lc = cloud(a, False)
+        rpts, rc = cloud(b, True)
+        if len(lpts) < 16 or len(lpts) != len(rpts) or sum((lc & rc).values()) < 0.97 * len(lpts):
+            continue
+        samples = lpts + rpts
+        center = tuple(sum(p[k] for p in samples) / len(samples) for k in range(3))
+        d_left, d_right = math.dist(left, center), math.dist(right, center)
+        if min(d_left, d_right) > 0.15 * length or min(d_left, d_right) > 0.65 * max(d_left, d_right):
+            continue
+        adjust_left = d_left > d_right
+        dest = a if adjust_left else b
+        heads[dest] = right if adjust_left else mirror(left)
+        name = targets[0 if adjust_left else 1]
+        notes.append(f"  {name} 参照对侧关节校正 {delta:.3f}cm（两侧过渡区各 {len(lpts)} 点）")
+    return notes
+
+
+def _aim_palms(heads, tails, biped_mapping, old_to_new):
+    """修改掌骨在导出表中的参考轴，不移动腕或指根，不让 Biped 强转整手。"""
+    indices = _hand_indices(biped_mapping, old_to_new)
+    for side in ("L", "R"):
+        hand = indices.get(f"Bip001 {side} Hand")
+        center = _palm_center(heads, indices, side)
+        if hand is not None and center is not None and math.dist(heads[hand], center) >= _DEGENERATE_EPS_CM:
+            tails[hand] = center
+
+
+def _palm_span(samples, scale, wrist, center):
+    """沿腕至指根的掌轴测量，排除手腕附近的袖口、护腕等离群点。"""
+    span = math.dist(wrist, center)
+    if span <= 0.5:
         return None
-    wrist = heads[hand_index]
-    roots = [target_to_new.get(f"Bip001 {side} Finger{i}") for i in range(5)]
-    if any(r is None for r in roots):
-        return None
-    centroid = tuple(sum(heads[r][k] for r in roots) / len(roots) for k in range(3))
-    axis = [centroid[k] - wrist[k] for k in range(3)]
-    span = math.sqrt(sum(v * v for v in axis))
-    if span < 1e-6:
-        return None
-    axis = [v / span for v in axis]
+    axis = [(center[k] - wrist[k]) / span for k in range(3)]
     projections = []
-    if deform is not None:
-        for vi, weights in enumerate(deform):
-            if not any(b == hand_index and w >= 0.5 for b, w in weights):
-                continue
-            v = convert_vec(positions[vi], scale)
-            projections.append(sum((v[k] - wrist[k]) * axis[k] for k in range(3)))
+    for point in samples:
+        v = convert_vec(point, scale)
+        projections.append(sum((v[k] - wrist[k]) * axis[k] for k in range(3)))
     if len(projections) < 30:
         return span
     projections.sort()
     lo = projections[int(len(projections) * 0.05)]
     hi = projections[int(len(projections) * 0.95)]
-    return max(0.5, hi - lo)
+    # 出现整段袖子跟手或只有很小一块手背有权重时，以实际关节间距为准。
+    return hi - lo if max(0.5, 0.65 * span) < hi - lo < 1.35 * span else span
 
 
 def _width_rows(scale: float, old_to_new: dict, heads: list, tails: list,
                 biped_mapping: dict | None, positions=None, deform=None):
-    """生成「手部粗细表」行：目标世界宽度，供 Max 端收缩 Biped 手掌/手指的粗细。
-
-    只处理 Hand / Finger0~4：这几节 Biped 默认最粗，和网格差得最明显。
-    列：biped_target \t width \t palm_len
-    第 3 列只有 Hand 两行有值（沿掌轴量出的真实掌长，见 `_palm_span`）；
-    其余行留空，老产物没有这一列时 Max 与判据侧都沿用旧行为。
-    返回 (含表头的正文行, 数据行数)。
-    """
+    """手掌和每节手指各量一次。横截面给 Biped #scale，掌长和末节长给盒跨度。"""
     lines = [_header_line(("biped_target", "width", "palm_len"))]
-    if not biped_mapping or not positions:
+    indices = _hand_indices(biped_mapping, old_to_new)
+    if not indices or not positions:
         return lines, 0
 
-    wanted = []
+    # positions 仍是 PMX 单位，heads/tails 已是 cm。只在量距离时 convert_vec 一次。
+    # 先按主控骨分组，避免把邻指当成这根手指的外轮廓，也不用对整张网格扫描 32 遍。
+    samples = {idx: [] for idx in indices.values()}
+    if deform is not None:
+        for p, weights in zip(positions, deform):
+            for idx, weight in weights:
+                if idx in samples and weight >= 0.5:
+                    samples[idx].append(p)
+
+    def width(idx, fallback=None):
+        radius = _bone_radius(samples[idx], scale, heads[idx], tails[idx], own_vertices=True)
+        if radius is None or radius <= _WIDTH_MIN_CM:
+            # 远端点数不足时沿用上一节。只有近端/手掌缺样本才退回全网格。
+            if fallback is not None:
+                return fallback
+            radius = _bone_radius(positions, scale, heads[idx], tails[idx])
+        return radius * 2.0 if radius is not None and radius > _WIDTH_MIN_CM else None
+
+    def add(name, section, length=None):
+        length_text = f"{length:.4f}" if length is not None and round(length, 4) > 0.5 else ""
+        lines.append(f"{name}\t{section:.4f}\t{length_text}")
+
+    # Biped 两侧共用指节数。仅真正的末节可按盒跨度设长度，其他节靠 limbs.tsv
+    # 校准相邻 pivot 的距离，不能再写长度轴，否则会推走下游关节。
+    links = semantic.finger_layout({idx: name for name, idx in indices.items()})[1]
     for side in ("L", "R"):
-        wanted.append(f"Bip001 {side} Hand")
-        for i in range(5):
-            wanted.append(f"Bip001 {side} Finger{i}")
+        hand_name = f"Bip001 {side} Hand"
+        hand = indices.get(hand_name)
+        if hand is not None:
+            section = width(hand)
+            center = _palm_center(heads, indices, side)
+            if section is not None:
+                length = (_palm_span(samples[hand], scale, heads[hand], center)
+                          if center is not None else None)
+                add(hand_name, section, length)
 
-    target_to_old: dict = {}
-    for old, target in biped_mapping.items():
-        if target:
-            target_to_old.setdefault(target, old)
-    target_to_new = {target: old_to_new[old]
-                     for target, old in target_to_old.items() if old in old_to_new}
-    palms = {side: _palm_span(positions, scale, deform,
-                              target_to_new.get(f"Bip001 {side} Hand"),
-                              heads, target_to_new, side)
-             for side in ("L", "R")}
-
-    count = 0
-    first_width: dict[str, float] = {}
-    for target in wanted:
-        old = target_to_old.get(target)
-        if old is None or old not in old_to_new:
-            continue
-        ni = old_to_new[old]
-        r = _bone_radius(positions, scale, heads[ni], tails[ni])
-        # 下限 0.02 是**导出厘米**（= 0.2mm）：比这还细的段量不出粗细，丢掉。
-        # 它是绝对的，所以 widths.tsv 的行集会随 scale 变 —— 这是设计，不是缺陷：
-        # 生产里 scale 由 `auto_scale` 钉成「角色 160cm 高」，厘米是稳定量纲。
-        # 上一轮反过来把它改成「PMX 单位 × scale」，香菱实测掉了两根 Finger3、
-        # 手掌算进手的粗细（3.6953 → 58.3399），已回滚。
-        if r is None or r <= _WIDTH_MIN_CM:
-            continue
-        side = target.split()[1]
-        palm = palms.get(side) if target.endswith(" Hand") else None
-        palm_text = f"{palm:.4f}" if palm else ""
-        lines.append(f"{target}\t{r * 2.0:.4f}\t{palm_text}")
-        first_width[target] = r * 2.0
-        count += 1
-
-    # ---- 第三节（末节）指骨：#139「第三节手指都比原来的结构长了一节」----
-    # 末节是**叶子骨**：`limbs.tsv` 只给「父→子」段定价（没有子关节就没有段），
-    # widths.tsv 原先也只覆盖 Hand + Finger0~4（第一节），于是末节三轴全部保留
-    # Biped 按身高给的默认值。林尼实测末节盒长 3.33/3.88/3.33/2.77cm，
-    # 而 PMX 末节骨 head→tail 只有 2.02/2.22/2.29/1.70cm ⇒ 长出 46~75%。
-    # 拇指 2.93cm 恰好接近默认的 2.77cm，所以用户说「除了大拇指」—— 数据自洽。
-    #
-    # 修法复用 #136 已有的第 3 列长度闭环（Max 侧 mmd2maxApplyWidths 的 palm 分支，
-    # 判据侧 box_rb/hand_length_cm）：把末节骨加进 widths.tsv，第 3 列填 PMX
-    # 末节骨 head→tail 长度。这一列的语义因此从「掌长」扩为「该骨长度轴的目标盒跨度」，
-    # Python 判据与 Max 写入仍读同一张表，不新增通道、不改 GRADED_SURFACE 的 check 集。
-    # 粗细沿用同一根手指第一节的实测值（指尖顶点稀，单独量不稳；同一指粗细相近）。
-    for side in ("L", "R"):
-        for i in range(5):
-            tip = f"Bip001 {side} Finger{i}2"
-            first = f"Bip001 {side} Finger{i}"
-            if first not in first_width:
-                continue
-            ni = target_to_new.get(tip)
-            if ni is None:
-                continue
-            h, t = heads[ni], tails[ni]
-            tip_len = ((h[0] - t[0]) ** 2 + (h[1] - t[1]) ** 2
-                       + (h[2] - t[2]) ** 2) ** 0.5
-            if tip_len <= 0.5:
-                continue
-            lines.append(f"{tip}\t{first_width[first]:.4f}\t{tip_len:.4f}")
-            count += 1
-    return lines, count
+        for digit in range(5):
+            section = None
+            for link in range(links):
+                name = f"Bip001 {side} Finger{digit}" + (str(link) if link else "")
+                idx = indices.get(name)
+                if idx is None:
+                    continue
+                section = width(idx, section)
+                if section is None:
+                    continue
+                length = math.dist(heads[idx], tails[idx]) if link + 1 == links else None
+                add(name, section, length)
+    return lines, len(lines) - 1
 
 
 _TOE_PLANES = 13   # 沿趾方向切几刀量鞋面轮廓
@@ -1593,47 +1776,6 @@ FOOT_HEELBOX = True
 # 这一个词是唯一开关：值原样写进 meta 的 foot_box_flat，再由 obj_run 搬进 MMD2MAX.CFG，
 # Max 侧读到的 bool 与这里写的 bool 同真同假（M1b 起中间不再取反）。
 FOOT_BOX_FLAT = True
-
-
-def _toe_sections(pts, faces, ball, ux, uy, t_hi, x_half, z_cap, planes):
-    """沿「脚掌→鞋尖」方向切 planes 个横截面，返回 (t, x_lo, x_hi, z_lo, z_hi) 列表。
-
-    为什么切面而不是「取某一片顶点」：鞋面是一条**向前下坡**的曲面，而 Biped 的骨盒
-    以 pivot 为中心对称，盒子能不能整块待在鞋里，取决于它前进方向上最低的那段鞋面。
-    香菱整只鞋落进窗口的顶点只有 266 个，按 0.5cm 分带每带只剩 2~14 个点，
-    取 max/min 会被单个装饰顶点带跑；切三角形才能量到顶点之间的真实轮廓。
-    """
-    ts = [(x - ball[0]) * ux + (y - ball[1]) * uy for (x, y, _z) in pts]
-    cand = []
-    for f in faces:                      # 预筛：三个顶点里至少有一个落在 t 窗口内
-        for i in range(3):
-            if -0.5 <= ts[f[i]] <= t_hi + 0.5:
-                cand.append(f)
-                break
-    out = []
-    for k in range(planes):
-        c = t_hi * k / (planes - 1)
-        hits = []
-        for f in cand:
-            seg = []
-            for i in range(3):
-                j = (i + 1) % 3
-                a, b = ts[f[i]], ts[f[j]]
-                if a == b or (a - c) * (b - c) > 0.0:
-                    continue
-                r = (c - a) / (b - a)
-                pa, pb = pts[f[i]], pts[f[j]]
-                x = pa[0] + (pb[0] - pa[0]) * r
-                z = pa[2] + (pb[2] - pa[2]) * r
-                if abs(x - ball[0]) <= x_half and z <= z_cap:
-                    seg.append((x, z))
-            if len(seg) >= 2:            # 只剩一个点 = 截面被窗口切断，整段丢掉
-                hits += seg
-        if hits:
-            xs = [p[0] for p in hits]
-            zs = [p[1] for p in hits]
-            out.append((c, min(xs), max(xs), min(zs), max(zs)))
-    return out
 
 
 def _foot_link_box(pts, ankle, ball, heelbox=None, flatten=None):
@@ -1918,7 +2060,7 @@ def _center_even_segments(center_present, target_to_old, old_to_new, heads):
     重排；bones.tsv 仍是 PMX 真值，只有 Biped 的目标关节位与段长被改。
     段校验判据从 limbs.tsv 的 desired_len / child_x~z 生成期望，改表后自动自洽。
 
-    只对「四个节点齐全」的模型生效；缺 Spine2（林尼只有两段）时返回空表 ——
+    只对「四个节点齐全」的模型生效；缺 Spine2 时返回空表 ——
     不凭空造节点，也不动 Pelvis→Spine 与 Neck→Head。
     返回 {child_target: (新 child 坐标, 新段长)}。
     """
@@ -1934,30 +2076,15 @@ def _center_even_segments(center_present, target_to_old, old_to_new, heads):
 
     a = head_of("Bip001 Spine")
     b = head_of("Bip001 Neck")
-    lt = head_of("Bip001 L Thigh")
-    rt = head_of("Bip001 R Thigh")
-    if a is None or b is None:
+    if a is None or b is None or b[2] - a[2] < 1e-4:
         return {}
-    # Bip001 的水平中点 = 左右大腿根的中点（Max 侧 mmd2maxHipAnchor / COM 锚点
-    # 用的正是这两个点）。用户 2026-11-09 第二轮反馈：Spine 必须从 Bip001 的
-    # 水平中点正上方起来，三节胸腔要竖直、不能沿 PMX 的斜线后仰。
-    if lt is not None and rt is not None:
-        hip = tuple((lt[k] + rt[k]) * 0.5 for k in range(3))
-    else:
-        hip = head_of("Bip001 Pelvis")
-        if hip is None:
-            hip = a
-    z0, z1 = a[2], b[2]
-    if z1 - z0 < 1e-4:
-        return {}
-    seg = (z1 - z0) / 3.0
-    x, y = hip[0], hip[1]
-    spine_pos = (x, y, z0)
-    pel_len = sum((hip[k] - spine_pos[k]) ** 2 for k in range(3)) ** 0.5
-    out = {"Bip001 Spine": (spine_pos, pel_len)}
-    for i, target in enumerate(("Bip001 Spine1", "Bip001 Spine2", "Bip001 Neck"),
-                               start=1):
-        out[target] = ((x, y, z0 + seg * i), seg)
+    # 等分只调整胸段内部两个关节，Spine 和 Neck 仍落在骨表的真实端点。
+    # 将 Spine 投影到髋正上方会丢失骨盆前倾的水平分量，造成错长。
+    step = tuple((v - u) / 3.0 for u, v in zip(a, b))
+    seg = math.dist(a, b) / 3.0
+    out = {}
+    for i, target in enumerate(("Bip001 Spine1", "Bip001 Spine2", "Bip001 Neck"), 1):
+        out[target] = (tuple(x + i * d for x, d in zip(a, step)), seg)
     return out
 
 
@@ -2002,8 +2129,12 @@ def _limb_rows(model, scale: float, old_to_new: dict, heads: list,
     # （用户截图：Pelvis 与 Spine 之间裂开一条缝，胸腔看着错位）。
     center_present = [t for t in CENTER_NODE_ORDER if t in target_to_old]
     center_pairs = list(zip(center_present, center_present[1:]))
-    even_center = _center_even_segments(center_present, target_to_old,
-                                        old_to_new, heads)
+    # 原生三段变形链保留实际枢轴。强制三等分会把中间的关节点推到其蒙皮区之外。
+    actual = tuple(target_to_old.get(t) for t in CENTER_NODE_ORDER[1:4])
+    if None not in actual and actual == semantic.authored_spine_chain(model):
+        even_center = {}
+    else:
+        even_center = _center_even_segments(center_present, target_to_old, old_to_new, heads)
 
     overrides = semantic.limb_mode_overrides()
     foot_pairs = {p for p, m in overrides.items() if m == "foot"}
@@ -2117,80 +2248,6 @@ def _limb_rows(model, scale: float, old_to_new: dict, heads: list,
     return lines, count
 
 
-def _accessory_parent_column(kept, old_to_new, parents, heads, biped_mapping,
-                             policy: str):
-    """计算「附属骨链根」在 Max 里应挂到哪个 Biped 节点，返回逐骨的新父序号列表
-    （-1 表示沿用 bones.tsv 第 3 列的默认父级）。
-
-    背景（用户实测反馈）：裙摆等附属骨在 MMD 里 parent = 下半身，而
-    下半身 被映射成 Bip001 Spine，于是整条裙摆挂在「腰以下一节」。
-    用户认为结构上应贴在几何最近的 Biped 骨上。
-
-    两种策略各有代价，所以做成可选：
-      - "nearest"（默认）：挂到「离该骨 head 最近的 Biped 节点」。用户要求：
-        裙摆根部在腰线上，就贴腰线那根骨（本模型实测 = Bip001 Spine1）。
-        2026-11-10 收窄：只对「原父在腰以下（Pelvis/Spine）」的链根提级；
-        原父已是中轴上段（Spine1/Spine2/Neck/Head）的链根保持 PMX 原父。
-        依据与实测见下面循环内那段注释（+KnotF CF A01 被吸到脖子的回归）。
-      - "hierarchy"：完全跟随 MMD 层级（裙摆跟『下半身』走）。
-        动画语义上更贴近 MMD 原作者意图，但视觉贴合度差。
-    """
-    count = len(kept)
-    column = [-1] * count
-    if policy != "nearest" or not biped_mapping:
-        return column
-
-    candidates = []
-    for old, target in biped_mapping.items():
-        if target and old in old_to_new:
-            ni = old_to_new[old]
-            candidates.append((ni, heads[ni], target))
-    if not candidates:
-        return column
-
-    center_candidates = [c for c in candidates if c[2] in CENTER_NODE_ORDER]
-
-    for ni in range(count):
-        old = kept[ni]
-        if biped_mapping.get(old):
-            # 自身就是 Biped 骨，不参与
-            continue
-        parent_new = parents[ni]
-        if parent_new < 0 or parent_new >= count:
-            continue
-        parent_target = biped_mapping.get(kept[parent_new])
-        if not parent_target:
-            # 父级不是 Biped 骨（还在附属骨链内部），不动
-            continue
-        # 2026-11-10：原父已是中轴上段（胸腔及以上）时尊重 PMX 层级，不再用
-        # 「几何最近」覆盖。nearest 的初衷只针对「裙摆挂在下半身、根部却在
-        # 腰线」这类视觉错位；无差别作用到所有链根时，会把 PMX 明确挂在
-        # 上半身2 的领口骨 +KnotF CF A01 吸到几何更近的「首」上
-        # （瓦雷莎实测：距 Spine2 13.47cm vs 距 Neck 10.71cm ⇒ 父 5 -> 6，
-        #  用户反馈「不是应该系在胸腔上吗，怎么父级是脖子」）。
-        # 腰以下（Pelvis / Spine）仍照常提级：裙摆、腰取消、尾巴行为不变；
-        # 原父不在中轴池的（手指尖等）本就走不到这个分支，也不受影响。
-        if parent_target in CENTER_NODE_ORDER[2:]:
-            continue
-        # 原本挂在躯干上的附属骨（裙摆/头发）只在躯干链里选最近节点：
-        # 否则侧面的裙根会因为「离手臂更近」而被挂到 UpperArm 上，
-        # 结果裙角跟着手臂甩 —— 比错一节还糟糕。
-        pool = center_candidates if (parent_target in CENTER_NODE_ORDER
-                                     and center_candidates) else candidates
-        hx, hy, hz = heads[ni]
-        best, best_d = -1, float("inf")
-        for cni, ch, _t in pool:
-            if cni == ni:
-                continue
-            d = (hx - ch[0]) ** 2 + (hy - ch[1]) ** 2 + (hz - ch[2]) ** 2
-            if d < best_d:
-                best_d, best = d, cni
-        # 只在「确实换了父级」时才写，避免把无操作也计入改挂数量
-        if best >= 0 and best != parent_new:
-            column[ni] = best
-    return column
-
-
 def _bone_node_names(bone_names, kept, biped_mapping):
     """每根**保留骨**在 Max 场景里的节点名，按新骨序号索引（口径见 `semantic.node_name`）。
 
@@ -2260,7 +2317,7 @@ def _physics_rows(model, scale: float, old_to_new: dict, kept_set: set,
         # 否则 `_to_new_skeleton` 会沿父链找到「下半身」= Bip001 Spine，
         # 于是腿上的 16 个刚体代理全挂在腰上（林尼实测）。
         raw_bone = (bone_redirect or {}).get(rb.bone_index, rb.bone_index)
-        bone_new = _to_new_skeleton(model, old_to_new, kept_set, raw_bone)
+        bone_new = _to_new_skeleton(model, old_to_new, kept_set, raw_bone, bone_redirect)
         px, py, pz = convert_vec(rb.position, scale)
         # 尺寸与位置必须用同一 scale（早期版本漏乘，代理会比骨架大 1/scale 倍）
         sx, sy, sz = (rb.size[0] * scale, rb.size[1] * scale, rb.size[2] * scale)
@@ -2312,6 +2369,44 @@ def _physics_rows(model, scale: float, old_to_new: dict, kept_set: set,
     return lines
 
 
+def _copy_texture_file(candidate, outdir, index, checksums):
+    """复用相同内容，保留改过的副本。只创建新文件，不写入已存在的路径。"""
+    import os
+    from mmd2max.texture_audit import _digest, _export_names, _local_file
+
+    def digest(path):
+        if path not in checksums:
+            checksums[path] = _digest(path)
+        return checksums[path]
+
+    for rel in _export_names(index, candidate, digest):
+        existing, status = _local_file(outdir, rel)
+        if existing is not None:
+            try:
+                if (existing.stat().st_size == candidate.stat().st_size
+                        and digest(existing) == digest(candidate)):
+                    return rel
+            except OSError:
+                continue  # 不能读回已存在的文件时，也保留它并换一个名字。
+        elif status == "missing":
+            created = None
+            try:
+                with candidate.open("rb") as src, (outdir / rel).open("xb") as dst:
+                    created = os.fstat(dst.fileno())
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            except OSError as exc:
+                if isinstance(exc, FileExistsError) and created is None:
+                    continue  # 另一个导出任务已创建该文件，不能覆盖。
+                if created is not None:
+                    # 只清理自己创建的残缺副本。目录、文件换成链接时一律保留。
+                    current, _ = _local_file(outdir, rel)
+                    if current is not None and os.path.samestat(current.lstat(), created):
+                        current.unlink()
+                raise
+            return rel
+    raise OSError("可用的贴图副本名已用尽")
+
+
 def _copy_textures(model, source, outdir, warnings):
     """复制贴图到 <outdir>/textures/，**改用 ASCII 文件名**，返回相对路径。
 
@@ -2320,73 +2415,69 @@ def _copy_textures(model, source, outdir, warnings):
     模型就是一片灰（用户反馈「你还没贴图呢」）。同时输出相对路径（相对 MTL 所在目录），
     这样整个导出目录可以整体搬走，不依赖绝对路径。
     """
-    texdir = outdir / "textures"
-    texdir.mkdir(parents=True, exist_ok=True)
+    import stat
+    from mmd2max.texture_audit import _linked, _local_file
+
+    try:
+        for directory in (outdir, outdir / "textures"):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                directory.mkdir(parents=directory == outdir)
+                info = directory.lstat()
+            if _linked(info) or not stat.S_ISDIR(info.st_mode):
+                raise OSError(f"目录为链接或非目录：{directory}")
+    except OSError as exc:
+        warnings.append(f"贴图目录不可用，已跳过复制：{exc}")
+        return [""] * len(model.textures)
     base = source.parent.resolve()
     texture_paths = []
+    checksums = {}
     for index, texture in enumerate(model.textures):
         if not texture:
             texture_paths.append("")
             continue
-        rel = texture.replace("\\", "/")
-        candidate = (base / rel).resolve()
-        # 越界防护：只接受位于模型目录（含子目录）内的贴图
+        # PMX 提供的文件名必须先通过校验。resolve() 会访问 UNC 或链接指向的路径。
+        candidate, status = _local_file(base, texture)
+        if candidate is None:
+            reason = {"unsafe": "路径越界或不安全", "missing": "不存在"}.get(status, "不可读")
+            warnings.append(f"贴图{reason}，已跳过：{texture!r}")
+            texture_paths.append("")
+            continue
         try:
-            candidate.relative_to(base)
-        except ValueError:
-            warnings.append(f"贴图路径越界，已跳过（不复制模型目录外的文件）：{texture}")
+            texture_paths.append(_copy_texture_file(candidate, outdir, index, checksums))
+        except OSError as exc:
+            warnings.append(f"贴图复制失败，已跳过：{texture!r}（{exc}）")
             texture_paths.append("")
-            continue
-        if not candidate.is_file():
-            warnings.append(f"贴图不存在，已跳过：{texture}")
-            texture_paths.append("")
-            continue
-        suffix = candidate.suffix.lower() or ".png"
-        ascii_name = f"tex_{index:04d}{suffix}"
-        target = texdir / ascii_name
-        if not target.is_file():
-            shutil.copy2(candidate, target)
-        # MTL 里写相对路径（Max 的 OBJ 导入器按 MTL 所在目录解析）
-        texture_paths.append(f"textures/{ascii_name}")
     return texture_paths
 
 
-def _png_has_alpha(path: Path) -> bool:
-    """只读 PNG 头判断有没有 alpha 通道（color type 6 = RGBA），不引入 Pillow 依赖。"""
-    try:
-        with path.open("rb") as stream:
-            head = stream.read(26)
-    except OSError:
-        return False
-    return (len(head) >= 26 and head[:8] == b"\x89PNG\r\n\x1a\n"
-            and head[12:16] == b"IHDR" and head[25] == 6)
-
-
 def _hidden_overlay_materials(model, texture_paths, outdir) -> set[int]:
-    """找出 MMD 的 spa/sph 叠加特效层：这些层在 3ds Max 里没有对应机制，需按透明处理。
+    """只隐藏与底层完全重合的透明效果层。弱半透明判据只适用于加算。
 
-    MMD 用「贴图 alpha」逐像素隐藏这类层（瓦雷莎 `髮+` 的贴图 99.6% 像素 alpha≈0，
-    且透明区的 RGB 全是 (0,0,0)）；而导出的 .mtl 只写 map_Kd、没有 opacity map，
-    3ds Max 就把透明黑当成不透明黑画出来。`髮+` 又是同一头发的第二次绘制（独立
-    顶点副本、8005 面），整层黑盖住底层 `髮` 的粉色发丝贴图 —— 用户 2026-11-09
-    反馈「瓦雷莎的头发没有正常贴图」。
-
-    识别口径不认模型也不认文件名：贴图带 alpha 通道 + 材质挂了 sphere/spa
-    （sphere_index >= 0 且 sphere_mode != 0）+ diffuse 本身不透明（说明它靠贴图
-    alpha 隐藏，而不是靠 d）。命中者在 MTL 补 `d 0.0000`（mmdmat22 的 d=0 已实测
-    被 Max 的 OBJ 导入器识别）。几何与面数完全不动，底层材质照常显示。
+    例如瓦雷莎的髮+ 是发片的第二次绘制，透明黑不应盖住底层头发。
+    林尼的普通衣服也使用 RGBA 贴图和球面贴图，但每个像素都完全不透明。
     """
-    hidden: set[int] = set()
+    from mmd2max.texture_alpha import duplicate_layers, overlay_alpha_png
+    from mmd2max.texture_audit import _local_file
+
+    candidates: set[int] = set()
+    transparent: dict[str, str | None] = {}
     for index, material in enumerate(model.materials):
-        if material.sphere_index < 0 or material.sphere_mode == 0:
-            continue
-        if material.diffuse[3] < 1.0:
-            continue          # 已由 MTL 的 d < 1 处理
+        if (not 0 <= material.sphere_index < len(texture_paths)
+                or not texture_paths[material.sphere_index]
+                or material.sphere_mode not in (1, 2) or material.diffuse[3] != 1.0):
+            continue  # PMX 显式指定的透明度由 MTL 的 d 字段处理。
         rel = texture_paths[material.texture_index] \
             if 0 <= material.texture_index < len(texture_paths) else ""
-        if rel and _png_has_alpha(outdir / rel):
-            hidden.add(index)
-    return hidden
+        if not rel:
+            continue
+        if rel not in transparent:
+            file, _ = _local_file(outdir, rel)
+            transparent[rel] = overlay_alpha_png(file) if file is not None else None
+        if transparent[rel] == "empty" or (material.sphere_mode == 2 and transparent[rel] == "faint"):
+            candidates.add(index)
+    return duplicate_layers(model, candidates)
 
 
 def _write_lines(path: Path, lines: list) -> None:
@@ -2475,6 +2566,11 @@ class Plan:
     keep_guides: bool = True
     # 锁骨权重裁剪阈值（cm）。0 = 关闭，逐字保持原 PMX 权重。
     clavicle_trim_cm: float = 0.0
+    enhance_skin: bool = True
+    twists: dict = field(default_factory=dict)
+    knee_drivers: dict = field(default_factory=dict)
+    knee_poses: list[str] = field(default_factory=list)
+    joint_blend: dict[int, float] = field(default_factory=dict)
 
     # ---- 网格 ----
     positions: list = field(default_factory=list)
@@ -2538,7 +2634,7 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
                max_skin_bones: int | None = None,
                accessory_parent: str = "nearest",
                keep_guides: bool = True, clavicle_trim_cm: float = 0.0,
-               model=None) -> Plan:
+               model=None, *, enhance_skin: bool = True) -> Plan:
     """把参数换算成 Plan。除读 PMX 外不产生任何副作用。
 
     model：已解析的 PMXModel，GUI 反复调参时传进来，省掉每次重新解析（大模型 ~2MB）。
@@ -2548,7 +2644,12 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     if model is None:
         model = load_pmx(source)
 
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("模型缩放必须为正的有限数")
+    if any(not math.isfinite(n) or n < 0 for n in (min_weight, clavicle_trim_cm)):
+        raise ValueError("权重阈值和锁骨裁剪宽度必须为非负有限数")
     plan = Plan(source=source, model=model, scale=scale, min_weight=min_weight,
+                enhance_skin=enhance_skin,
                 humanoid_only=humanoid_only, filter_useless=filter_useless,
                 accessory_parent=accessory_parent, keep_guides=keep_guides,
                 clavicle_trim_cm=clavicle_trim_cm)
@@ -2580,12 +2681,12 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     # 同坐标的重复躯干骨（如本模型的「下半身」与「腰」完全同位）要彻底剔除，
     # 否则它仍会作为 Bone 留在场景里，裙摆等附属骨就还挂在它下面。
     dropped_torso = semantic.dropped_torso_indices(model)
-    # 脚趾 EX 辅助骨（足先EX/つま先EX 及其子链）与撑满鞋头的 Biped Toe0 重叠，整段删除
-    toe_ex = semantic.dropped_toe_ex_indices(model)
+    # 足先 EX 和空辅助末端与 Biped Toe0 重叠，保留仍有权重、刚体的独立附件。
+    toe_ex = semantic.dropped_toe_ex_indices(model, biped_mapping)
     if toe_ex:
         dropped_torso |= toe_ex
-        plan.notes.append(f"  脚趾 EX 辅助骨：{len(toe_ex)} 根（含子链）已删除——"
-                          "它们与 Biped Toe0 重叠在鞋头里；权重/刚体归并到 つま先、足首")
+        if humanoid_only or filter_useless:
+            plan.notes.append(f"  合并脚趾 EX 和空辅助末端 {len(toe_ex)} 根，保留独立鞋饰")
 
     # ---- 并行变形骨（D 骨）改绑：必须在权重归并之前，改的是原始 PMX 骨序号 ----
     # 有些模型（林尼）把整条腿的蒙皮放在「左足D/左ひざD/左足首D/左足先EX」这套
@@ -2606,9 +2707,14 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     # 「辅助骨骼」开关：默认 True = 行为与历轮基线逐字相同。关掉它只丢
     # semantic.guide_bone_indices 判出来的那批骨（既无 Biped 目标、又无蒙皮权重、
     # 又无刚体引用、又不是 IK），权重照样经 _remap_humanoid 归到保留祖先。
+    # 捩骨虽由其他骨驱动，却有真实蒙皮。仅保留能确定驱动区段与比例的链。
+    twists = {} if humanoid_only else twist_plan(model, biped_mapping, deform)
+    plan.twists = twists
+    if twists:
+        plan.notes.append(f"  保留带权捩骨和驱动骨 {len(twists)} 根，按原模型比例分散手臂扭转")
     guides = set()
     if not keep_guides:
-        guides = semantic.guide_bone_indices(model, biped_mapping)
+        guides = semantic.guide_bone_indices(model, biped_mapping) - twists.keys()
         if guides:
             dropped_torso |= guides
             names = "、".join(model.bones[i].name for i in sorted(guides)[:12])
@@ -2616,20 +2722,22 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
                               f"如 {names}；权重归并到保留祖先")
     roles = None
     if humanoid_only:
-        skeleton = _humanoid_skeleton(model, scale, biped_mapping, dropped_torso)
+        skeleton = _humanoid_skeleton(model, scale, biped_mapping, dropped_torso, twin_redirect)
         kept, old_to_new, parents, heads, tails = skeleton
         kept_set = set(kept)
         deform = _remap_humanoid(deform, positions, model, kept_set, old_to_new,
-                                 heads, scale)
+                                 heads, scale, twin_redirect)
         bone_names = [model.bones[i].name for i in kept]
         plan.notes.append(f"  人形骨骼：{len(kept)} / 原 {len(model.bones)} 根")
     elif filter_useless:
-        roles = semantic.classify_bone_roles(model)
-        skeleton = _useful_skeleton(model, scale, roles, biped_mapping, dropped_torso)
+        roles = semantic.classify_bone_roles(model, biped_mapping)
+        roles.update(dict.fromkeys(twists, "skeleton"))
+        skeleton = _useful_skeleton(model, scale, roles, biped_mapping, dropped_torso,
+                                    twin_redirect)
         kept, old_to_new, parents, heads, tails = skeleton
         kept_set = set(kept)
         deform = _remap_humanoid(deform, positions, model, kept_set, old_to_new,
-                                 heads, scale)
+                                 heads, scale, twin_redirect)
         bone_names = [model.bones[i].name for i in kept]
         n_control = sum(1 for r in roles.values() if r == "control")
         n_morph = sum(1 for r in roles.values() if r == "morph")
@@ -2657,7 +2765,13 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     plan.notes.extend(_relocate_toe_joints(
         heads, tails, biped_mapping, old_to_new, positions, scale))
     # 眼部 tip 骨（目先/瞳）的 tail 在 MMD 里指得很远，画出来像长箭头；压短它
+    plan.notes.extend(refine_accessory_tails(
+        model, scale, kept, parents, heads, tails, biped_mapping, managed=twists))
     _clamp_tip_bone_lengths(bone_names, parents, heads, tails)
+    if enhance_skin:
+        plan.notes.extend(_align_mirrored_knuckles(
+            heads, parents, biped_mapping, old_to_new, positions, deform, scale))
+    _aim_palms(heads, tails, biped_mapping, old_to_new)
     # 胸部骨：PMX 给的是一根竖直牙签，改成指向网格里量出来的乳头
     kept_names_en = [model.bones[old].name_en for old in kept]
     breast_notes = _aim_breast_bones(
@@ -2680,14 +2794,22 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
         plan.notes.append(f"  颈部：Neck 移到颈部网格实测中线，前后位移 {neck_shift:.2f}cm")
     # 颈部特写的取景框：排在 _center_neck **之后** —— 量的是「颈骨最后落在哪」，
     # 挪过骨再框才罩得住；先框后挪就等于框里那节骨被自己推出去了（#70 那一类分叉）。
+    _align_torso_tails(model, heads, tails, biped_mapping, old_to_new, scale)
+    if chest_band is None:
+        chest_band = _shoulder_band(heads, biped_mapping, old_to_new, positions, scale)
+        if chest_band:
+            plan.notes.append(_band_note("肩胸", chest_band))
     neck_band = _neck_band(heads, tails, biped_mapping, old_to_new, positions, scale)
     if neck_band:
         plan.notes.append(_band_note("颈部", neck_band))
 
     # ---- 脚尖改绑：必须排在 skin_flag 统计之前 ----
     # 排后面的话 Toe0 会以「权重合计 0」被 min_weight 剪出蒙皮列表，改了也白改。
+    toe_blocked = toe_split_exclusions(model, faces, positions, deform, heads,
+                                       biped_mapping, old_to_new, scale, vert_remap,
+                                       toe_ex=toe_ex) if TOE_SPLIT else set()
     deform, toe_notes = _split_toe_weights(deform, positions, scale, heads, parents,
-                                           biped_mapping, old_to_new)
+                                           biped_mapping, old_to_new, blocked=toe_blocked)
     plan.notes.extend(toe_notes)
 
     # ---- 胸部权重分区：排在 _aim_breast_bones **之后**（那一刀靠「2」骨有蒙皮才能
@@ -2702,22 +2824,69 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     deform, clav_notes = _trim_clavicle_weights(
         deform, positions, scale, biped_mapping, old_to_new, clavicle_trim_cm)
     plan.notes.extend(clav_notes)
+    # 局部权重算法使用最终导出顶点和骨骼编号。先挂载这些表，权重修正后再统一统计。
+    plan.positions = positions
+    plan.faces = faces
+    plan.vert_remap = vert_remap
+    plan.old_to_new = old_to_new
+    plan.heads = heads
+    plan.biped_mapping = biped_mapping
+    plan.knee_drivers = knee_drivers(model, biped_mapping, old_to_new, twin_redirect)
+    for index, driver in plan.knee_drivers.items():
+        parents[index] = driver.thigh
+    if plan.knee_drivers:
+        plan.notes.append(f"  恢复膝辅助骨的原始旋转继承 {len(plan.knee_drivers)} 根")
+    sleeve_blend = {}
+    knee_blend = {}
+    knee_regions = []
+    if enhance_skin and not humanoid_only:
+        deform, rigid_notes = rigidify_accessories(
+            model.materials, faces, positions, deform, scale, model=model, vert_remap=vert_remap)
+        plan.notes.extend(rigid_notes)
+        deform, sleeve_notes = relax_sleeve_weights(
+            model, faces, positions, deform, biped_mapping, old_to_new, twists, vert_remap,
+            joint_blend=sleeve_blend)
+        plan.notes.extend(sleeve_notes)
+        deform, hand_notes = relax_knuckle_weights(
+            model, faces, positions, deform, heads, biped_mapping, old_to_new, scale, vert_remap)
+        plan.notes.extend(hand_notes)
+        plan.deform = deform
+        fitted, knee_blend, knee_regions = knee_profile_updates(plan)
+        knee_updates = {}
+        if len(knee_regions) < 2:
+            covered = {r.calf for r in knee_regions}
+            knee_updates = {i: row for i, row in knee_weight_updates(plan).items()
+                            if all(bone not in covered for bone, _ in row)}
+        if knee_regions:
+            plan.notes.append(f"  膝关节截面拟合 {len(knee_regions)} 侧，调整 {len(fitted)} 个顶点")
+        for label, updates in (("膝关节", knee_updates), ("膝前及膝窝", fitted),
+                               ("手腕", wrist_weight_updates(plan))):
+            if not updates:
+                continue
+            if deform is plan.deform:
+                deform = list(deform)
+            for vi, weights in updates.items():
+                deform[vi] = weights
+            plan.notes.append(f"  {label}：调整 {len(updates)} 个顶点的关节权重")
+
+    # 剪枝会沿 parents 向上查找，因此必须先把捩骨与肘、腕各自接回 Biped。
+    if twists:
+        apply_twist_geometry(twists, old_to_new, parents, heads, tails)
 
     # ---- 先确定要加入 Skin 的骨骼（skin_flag），再据此剪枝 deform ----
     bone_total = len(heads)
-    totals = [0.0] * bone_total
-    for weights in deform:
-        for bone_index, weight in weights:
-            if 0 <= bone_index < bone_total:
-                totals[bone_index] += weight
+    deform, totals = _skin_totals(deform, bone_total)
     if min_weight > 0.0:
         skin_flag = [1 if totals[i] >= min_weight else 0 for i in range(bone_total)]
     else:
-        skin_flag = [1] * bone_total
+        # 保留场景中的控制、物理与末端节点，空槽不进 Skin 列表。
+        skin_flag = [int(t > 0.0) for t in totals]
 
     if min_weight > 0.0:
         # parents 已是「导出后新序号」空间，直接当父链用（不能用 model.bones[...]）
-        deform = _prune_weights(deform, skin_flag, parents)
+        deform = _prune_weights(deform, skin_flag, parents, positions=positions,
+                                heads=heads, scale=scale)
+        deform, totals = _skin_totals(deform, bone_total)
 
     skin_count = sum(skin_flag)
     if max_skin_bones is not None and skin_count > max_skin_bones:
@@ -2728,7 +2897,7 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
 
     # ---- 附属骨链根改挂（策略由 accessory_parent 决定）----
     max_parent_col = _accessory_parent_column(
-        kept, old_to_new, parents, heads, biped_mapping, accessory_parent)
+        kept, old_to_new, parents, heads, biped_mapping, accessory_parent, deform=deform)
     reparented = sum(1 for v in max_parent_col if v >= 0)
     if reparented:
         plan.notes.append(f"  附属骨改挂（策略={accessory_parent}）：{reparented} 条链根")
@@ -2740,16 +2909,25 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
         warnings.append("以下人形骨骼存在语义冲突（多根骨命中同一语义 ID）："
                         + "、".join(biped_conflicts))
 
+    # 附件按 PMX 枢轴完成挂接后再校准 Max 骨盆，避免改变衣物根的归属。
+    _align_pelvis(heads, tails, biped_mapping, old_to_new)
+    neck_warning = _neck_warning(heads, biped_mapping, old_to_new)
+    if neck_warning:
+        warnings.append(neck_warning)
+
     # ---- 各 TSV 正文 ----
     bones_lines = _bone_rows(bone_names, kept, parents, heads, tails, skin_flag,
                              roles, biped_mapping, max_parent_col)
+    append_twist_columns(bones_lines, twists, old_to_new)
+    append_knee_columns(bones_lines, plan.knee_drivers)
     biped_map_lines = _biped_map_rows(kept, bone_names, biped_mapping)
 
     morph_lines, morph_count = _morph_rows(model, scale, vert_remap)
     vertex_morphs = sum(1 for m in model.morphs if m.morph_type == 1)
-    if vertex_morphs > MAX_MORPH_CHANNELS:
+    overflow = sum(line.endswith("\tCHANNEL_FULL") for line in morph_lines)
+    if overflow:
         warnings.append(
-            f"顶点变形 {vertex_morphs} 个，超过 3ds Max Morpher 的 100 通道上限，"
+            f"有效顶点变形 {morph_count + overflow} 个，超过 3ds Max Morpher 的 100 通道上限，"
             f"只导出前 {MAX_MORPH_CHANNELS} 个（其余在 morphs.tsv 里标 CHANNEL_FULL）。"
             "需要全部表情就得分组：复制一份 .max 再换一批通道。")
 
@@ -2817,19 +2995,14 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
         *band_meta_pairs("neck", neck_band),
     ]
 
-    plan.positions = positions
     plan.normals = normals
     plan.uvs = uvs
-    plan.faces = faces
     plan.deform = deform
-    plan.vert_remap = vert_remap
     plan.dropped_verts = dropped_verts
     plan.bone_names = bone_names
     plan.kept = kept
     plan.kept_set = kept_set
-    plan.old_to_new = old_to_new
     plan.parents = parents
-    plan.heads = heads
     plan.tails = tails
     plan.roles = roles
     plan.totals = totals
@@ -2838,7 +3011,6 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     plan.max_parent_col = max_parent_col
     plan.reparented = reparented
     plan.neck_shift = neck_shift
-    plan.biped_mapping = biped_mapping
     plan.biped_missing = biped_missing
     plan.biped_conflicts = biped_conflicts
     plan.bones_lines = bones_lines
@@ -2858,10 +3030,38 @@ def build_plan(source: Path, scale: float = 0.08, min_weight: float = 0.0,
     plan.spine_links = spine_links
     plan.fingers = fingers
     plan.finger_links = finger_links
+    if enhance_skin:
+        plan.joint_blend = joint_blend_weights(plan)
+        for region in knee_regions:
+            for i in region.vertices:
+                plan.joint_blend.pop(i, None)
+                if knee_blend.get(i, 0.) > 0. and len(deform[i]) > 1:
+                    plan.joint_blend[i] = knee_blend[i]
+        for i, value in sleeve_blend.items():
+            if len(deform[i]) > 1:
+                plan.joint_blend[i] = max(value, plan.joint_blend.get(i, 0.))
+        if knee_regions:
+            plan.knee_poses = knee_pose_lines(plan, knee_regions)
+            if plan.knee_poses:
+                plan.notes.append(f"  膝窝接触修形 {len(plan.knee_poses)} 行，按左右腿屈曲角度独立驱动")
+    plan.meta_lines.append(f"knee_pose_rows\t{len(plan.knee_poses)}")
+    plan.meta_lines.append(f"joint_blend_count\t{len(plan.joint_blend)}")
+    if plan.joint_blend:
+        plan.notes.append(f"  局部保体积：为 {len(plan.joint_blend)} 个关节顶点增加 DQ 混合")
     return plan
 
 
-def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dict:
+def source_report(source: Path, model, *, exported_dir=None, compare_textures=False):
+    """检查原始索引及实际的贴图槽。保留所有骨骼、顶点、材质与文件。"""
+    report = audit_source(model)
+    report["texture_audit"] = audit_textures(model, source, exported_dir=exported_dir,
+                                               max_pairs=2 if compare_textures else 0)
+    report["compare_textures"] = compare_textures
+    return report
+
+
+def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True, *,
+           compare_textures: bool = False) -> dict:
     """把 Plan 落盘：OBJ / MTL / 贴图 + 全部 TSV。
 
     参数（scale / 骨架模式 / min_weight / 附属骨策略）全部在 `build_plan()` 里，
@@ -2882,7 +3082,7 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
     """
     scale = plan.scale
     model = plan.model
-    warnings = plan.warnings
+    warnings = list(plan.warnings)
     outdir.mkdir(parents=True, exist_ok=True)
 
     for note in plan.notes:
@@ -2892,7 +3092,10 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
     workers = 4
 
     # ---- 网格 / 权重文本（deform 已由 build_plan 定稿）----
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    # 小模型在 Windows 上启动子进程和传递中间值的开销大于并行收益。
+    small = len(plan.positions) <= 60000 and len(plan.faces) <= 100000
+    pool_context = nullcontext() if small else ProcessPoolExecutor(max_workers=workers)
+    with pool_context as pool:
         v_lines = _collect(pool, _worker_vertices,
                            [(s, c, scale, obj_y_up)
                             for s, c in _chunked(plan.positions, chunk)],
@@ -2923,8 +3126,8 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
     hidden_overlay = _hidden_overlay_materials(model, texture_paths, outdir)
     if hidden_overlay:
         warnings.append(
-            "MMD spa/sph 叠加层在 3ds Max 没有对应机制，已按完全透明处理（否则透明黑"
-            "会盖住底层贴图）：材质 " + "、".join(
+            "以下 spa/sph 叠加材质的贴图大部分透明，且与底层几何、UV 和蒙皮权重重合，"
+            "已隐藏以免遮挡底层贴图 " + "、".join(
                 f"mmdmat{i}({model.materials[i].name})"
                 for i in sorted(hidden_overlay)))
 
@@ -2974,8 +3177,6 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
     _write_lines(morphs_path, plan.morph_lines)
     if plan.morph_count:
         print(f"  顶点 morph（Morpher 通道）：{plan.morph_count} 个")
-    if plan.vertex_morphs > MAX_MORPH_CHANNELS:
-        print(f"  警告：表情 {plan.vertex_morphs} 个 > Morpher 上限 100，已截断")
 
     # ---- 物理刚体 & 关节 ----
     physics_path = outdir / f"{source.stem}_physics.tsv"
@@ -3026,9 +3227,20 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
             if new_i >= 0:
                 stream.write(f"{new_i}\n")
 
+    # 额外的 DQ 混合与原本 SDEF/QDEF 分开；关闭时用空表覆盖上一次的值。
+    pose_path = outdir / f"{source.stem}_knee_poses.tsv"
+    _write_lines(pose_path, [KNEE_HEADER, *plan.knee_poses])
+    blend_path = outdir / f"{source.stem}_joint_blend.tsv"
+    with blend_path.open("w", encoding="utf-8") as stream:
+        stream.write("vertex_index\tdq_weight\n")
+        for i, weight in sorted(plan.joint_blend.items()):
+            stream.write(f"{i}\t{weight:.6f}\n")
+
     # ---- 元数据（装配口径见 MMD2MAX.CFG：obj_run.py 按这份 meta 生成）----
     meta_path = outdir / f"{source.stem}_meta.tsv"
-    _write_lines(meta_path, plan.meta_lines)
+    from mmd2max.texture_audit import expected_bitmap_slots
+    slots, alpha = expected_bitmap_slots(model, texture_paths, outdir)
+    _write_lines(meta_path, [*plan.meta_lines, f"bitmap_slots\t{slots}", f"alpha_slots\t{alpha}"])
     if "SDEF" in model.deform_types or "QDEF" in model.deform_types:
         # 装配侧已按顶点恢复 DQ（见 max_import_obj.ms 的 mmd2maxApplySkin）；
         # meta 的 has_sdef / has_qdef 仍进定价指纹（verdicts.export_config 的 dq= 那一维），
@@ -3038,20 +3250,26 @@ def export(source: Path, outdir: Path, plan: Plan, obj_y_up: bool = True) -> dic
               "Max 侧按这些顶点刷 DQ 蒙皮以保住弯肘/拧腕体积；"
               "meta 的 has_sdef / has_qdef 仍进 dq= 定价指纹。")
 
-    # ---- 材质：只交 .mtl，不再另出清单 ----
-    # 以前这里还写一份 <name>_materials.tsv（alpha / spec / sphere / draw_flags），
-    # 注释写的是「供将来 Max 端构建更完整的材质」。将来一直没来：Max 侧只自检
-    # `.mtl` 的 mtllib / map_Kd（scripts/max_import_obj.ms 的材质自检），全仓库没有任何
-    # 读者，只有 stdout 打印一行路径。留着的代价不是磁盘，是「看起来像契约」——
-    # 会让人以为改材质口径要改这张表，而真正的口径在 .mtl 里。
-    # MMD 特有的 sphere_mode / draw_flags 确实没进 .mtl；真要接toon时从 pmx 现读
-    # （mmd2max/pmx.py 的 Material 已经解析了这些字段），不要预先落一张没人读的表。
+    # 源资料诊断与 Max 验收分开。导出不改 PMX，不按相似度自动接线。
+    report = source_report(source, model, exported_dir=outdir, compare_textures=compare_textures)
+    report_path = outdir / f"{source.stem}_source_audit.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+                           encoding="utf-8")
+    warnings.extend(report["warnings"])
+    textures = report["texture_audit"]
+    print(f"  源模型检查 {report_path}，未列入 PMX 贴图表的候选文件 {len(textures['unlisted'])} 个")
+    for pair in textures["near_duplicates"]:
+        print(f"  相似贴图 {pair['referenced']} 与 {pair['unlisted']}，"
+              f"不同像素 {pair['different_pixels']}/{pair['pixels']}，保留 PMX 引用")
+    if textures["warnings"]:
+        warnings.append("贴图检查有未完成项，详见源模型检查报告。")
 
     for w in warnings:
         print(f"  [警告] {w}")
 
     return {
         "obj": obj_path,
+        "source_audit": report_path,
         "mtl": outdir / mtl_name,
         "bones": bones_path,
         "biped_map": biped_map_path,
@@ -3088,19 +3306,25 @@ def auto_scale(source: Path, target_cm: float = 160.0, model=None) -> float:
     """
     if model is None:
         model = load_pmx(source)
+    if not math.isfinite(target_cm) or target_cm <= 0:
+        raise ValueError("目标身高必须为正的有限数")
     if not model.vertices:
         return 8.0  # 兜底：1 MMD 单位≈8cm 的常用经验值
-    ys = [v.position[1] for v in model.vertices]
+    # 高度和实际送进 Max 的网格一致，忽略不被面引用的孤立点。
+    used = {i for face in model.faces for i in face}
+    ys = [v.position[1] for i, v in enumerate(model.vertices) if not used or i in used]
     h = max(ys) - min(ys)
     if h <= 0:
         return 8.0
-    return round(target_cm / h, 4)
+    scale = target_cm / h
+    return round(scale, 4) if scale >= 1 else scale
 
 
 def main(argv: list[str]) -> int:
     # --drop-guides 是开关而不是位置参数：插在任意位置都生效，免得为它重排 5~7 号槽
     keep_guides = "--drop-guides" not in argv
-    argv = [a for a in argv if a != "--drop-guides"]
+    enhance_skin = "--no-skin-enhance" not in argv
+    argv = [a for a in argv if a not in ("--drop-guides", "--no-skin-enhance")]
     # 锁骨权重裁剪：--clavicle-trim <cm>，默认 0 = 关。命名开关而非第 8 个位置参数，
     # 免得为了开它必须把前面 5 个位置槽全填一遍。
     clavicle_trim = 0.0
@@ -3121,7 +3345,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 3:
         print("用法: python -m mmd2max.export_obj <input.pmx> <outdir> "
               "[scale|auto] [min_weight] [humanoid|full] [accessory_parent] "
-              "[--clavicle-trim N] [--drop-guides]")
+              "[--clavicle-trim N] [--drop-guides] [--no-skin-enhance]")
         return 1
     source = Path(argv[1])
     outdir = Path(argv[2])
@@ -3148,7 +3372,7 @@ def main(argv: list[str]) -> int:
     info = export(source, outdir, build_plan(
         source, scale, min_weight, humanoid_only=humanoid_only,
         filter_useless=filter_useless, accessory_parent=accessory,
-        keep_guides=keep_guides, clavicle_trim_cm=clavicle_trim))
+        keep_guides=keep_guides, clavicle_trim_cm=clavicle_trim, enhance_skin=enhance_skin))
     for key in ("obj", "bones", "weights", "morphs", "physics"):
         print(f"  {key}: {info[key]}")
     print(f"  顶点 {info['vertex_count']}  三角面 {info['face_count']}  "

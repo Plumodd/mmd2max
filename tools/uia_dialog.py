@@ -14,12 +14,18 @@ UIA 能按**按钮名**精确 Invoke，所以这里把它做成唯一通路，�
 用法：
     from uia_dialog import dialog_buttons, invoke_safe_button
     buttons = dialog_buttons("Startup Failure")        # -> ["Continue Without Restore", ...]
-    ok = invoke_safe_button("Startup Failure", "Continue Without Restore")
+    ok, info = invoke_safe_button("Startup Failure", "Continue Without Restore", pid=proc.pid)
 """
 from __future__ import annotations
 
 import os
 import subprocess
+
+
+SAFE_STARTUP_BUTTONS = {
+    "Startup Failure": "Continue Without Restore",
+    "Heads Up": "Continue",
+}
 
 # PowerShell 侧的脚本常量：所有外部输入都走环境变量，绝不拼进脚本正文，
 # 免得标题/按钮名里的引号变成命令注入点。
@@ -29,7 +35,9 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $auto = [System.Windows.Automation.AutomationElement]
 $root = $auto::RootElement
-$winLike = '*' + $env:MMD2MAX_WIN + '*'
+$needle = $env:MMD2MAX_WIN
+$owner = [int]$env:MMD2MAX_OWNER_PID
+$targets = @()
 $want = $env:MMD2MAX_BUTTON
 $doClick = $env:MMD2MAX_CLICK
 $btnCond = New-Object System.Windows.Automation.PropertyCondition(
@@ -37,23 +45,35 @@ $btnCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.ControlType]::Button)
 $invokeType = [System.Windows.Automation.InvokePattern]::Pattern
 $found = 0
-foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children,
-                             [System.Windows.Automation.Condition]::TrueCondition)) {
+$windowCondition = [System.Windows.Automation.Condition]::TrueCondition
+if ($owner -gt 0) {
+    $windowCondition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $owner)
+}
+foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windowCondition)) {
+    if ($owner -gt 0 -and $w.Current.ProcessId -ne $owner) { continue }
     $name = $w.Current.Name
-    if ($name -notlike $winLike) { continue }
+    if ($name.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
     $found = $found + 1
     Write-Output ("WIN|" + $name + "|" + $w.Current.ClassName)
     foreach ($b in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)) {
         $bn = $b.Current.Name
         $en = $b.Current.IsEnabled
         Write-Output ("BTN|" + $bn + "|enabled=" + $en)
-        if ($doClick -eq '1' -and $bn -eq $want -and $en) {
-            try {
-                ($b.GetCurrentPattern($invokeType)).Invoke()
-                Write-Output ("INVOKED|" + $bn)
-            } catch {
-                Write-Output ("INVOKE_FAILED|" + $bn + "|" + $_.Exception.Message)
-            }
+        if ($doClick -eq '1' -and $bn -ceq $want -and $en -and
+            $owner -gt 0 -and $b.Current.ProcessId -eq $owner) {
+            $targets += $b
+        }
+    }
+}
+if ($found -eq 1 -and $targets.Count -eq 1) {
+    $b = $targets[0]
+    if ($b.Current.IsEnabled -and $b.Current.ProcessId -eq $owner -and $b.Current.Name -ceq $want) {
+        try {
+            ($b.GetCurrentPattern($invokeType)).Invoke()
+            Write-Output ("INVOKED|" + $want)
+        } catch {
+            Write-Output ("INVOKE_FAILED|" + $want + "|" + $_.Exception.Message)
         }
     }
 }
@@ -61,10 +81,13 @@ if ($found -eq 0) { Write-Output 'NO_WINDOW' }
 """
 
 
-def _call(win: str, button: str, click: bool) -> list[str]:
+def _call(win: str, button: str, click: bool, pid: int = 0) -> list[str]:
+    if click and (type(pid) is not int or pid <= 0 or SAFE_STARTUP_BUTTONS.get(win) != button):
+        return ["ERROR|仅允许处理指定 Max 新进程的白名单启动按钮"]
     env = dict(os.environ)
     env.update({
         "MMD2MAX_WIN": win,
+        "MMD2MAX_OWNER_PID": str(pid),
         "MMD2MAX_BUTTON": button,
         "MMD2MAX_CLICK": "1" if click else "0",
     })
@@ -106,11 +129,11 @@ def dialog_buttons(win: str) -> list[str]:
     return [b["name"] for b in buttons]
 
 
-def invoke_safe_button(win: str, button: str) -> tuple[bool, dict]:
+def invoke_safe_button(win: str, button: str, *, pid: int) -> tuple[bool, dict]:
     """按**确切按钮名**Invoke。名字不在窗口里就什么都不做。
 
     返回 (是否点成功, 解析后的观测结果)，调用方拿 buttons 去写日志，
     这样「为什么没点到」是可查的，而不是又一次静默失败。
     """
-    info = parse_lines(_call(win, button, True))
+    info = parse_lines(_call(win, button, True, pid))
     return info["invoked"] == button, info

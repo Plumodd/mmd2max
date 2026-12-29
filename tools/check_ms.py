@@ -1085,6 +1085,7 @@ def check_oracle_independence(src: str) -> list[str]:
 # 列在这里必须说得出「谁写它」，因为状态变量被第二次赋值是脏读数的来源，
 # 而 CFG 变量被第二次赋值意味着「Python 说的数不算了」—— 那正是规则 IV 要防的。
 CFG_STATE: dict[str, str] = {
+    "MMD2MAX_AUTO_EXIT_ARMED": "本次新建的空白装配会话才可在结束时退出",
     "MMD2MAX_CFG": "生成脚本注入的唯一外部变量（CFG 路径）",
     "MMD2MAX_CFG_TBL": "mmd2maxLoadCfg 读进来的整张表",
     "MMD2MAX_CFGSUMMARY": "LoadCfg 拼好的摘要，InitLog 之后才打印",
@@ -1093,7 +1094,6 @@ CFG_STATE: dict[str, str] = {
     "MMD2MAX_BOXAXIS_MAP": "骨盒轴账（只 append）",
     "MMD2MAX_BOXWH_MAP": "骨盒宽/高轴账（写入侧逐根记，回读侧认账；同骨后写覆盖）",
     "MMD2MAX_CENTER_TARGET": "mmd2maxReadLimbs 从 limbs.tsv 记下的中轴均匀三节父骨名单（段校验按骨盒长度报数用）",
-    "MMD2MAX_LEG_NATIVE": "mmd2maxMain 按 sdef_vertices.tsv 是否有数据行设置的 Calf 原生膝铰链开关",
     "MMD2MAX_SHOTMESH": "截图段暂存的网格名单",
     "MMD2MAX_SHOTFILL": "截图段暂存的填充设置",
     "MMD2MAX_SHOTPIXEL": "截图段暂存的像素读数（#115）",
@@ -1286,7 +1286,10 @@ def main(argv: list[str]) -> int:
     total = 0
     for path in targets:
         problems = check_file(path)
-        label = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        try:
+            label = path.relative_to(ROOT)
+        except ValueError:
+            label = path
         if problems:
             total += len(problems)
             print(f"[FAIL] {label}：{len(problems)} 个问题")

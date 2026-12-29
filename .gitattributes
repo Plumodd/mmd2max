@@ -1,0 +1,3 @@
+regress_nophys.sh text eol=lf
+regress_phys.sh text eol=lf
+*.bat text eol=crlf

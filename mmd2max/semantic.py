@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from pathlib import Path
 
 from mmd2max import app_paths, coords
@@ -357,15 +358,115 @@ def load_config_definitions() -> dict:
     return result
 
 
-def _name_to_sid() -> dict:
+def _name_key(name: str) -> str:
+    return re.sub(r"[\s_.-]+", "", unicodedata.normalize("NFKC", name).casefold())
+
+
+def _marker_name(name: str) -> str:
+    """只折叠全半角和两端空白，保留 D 标记的大小写以及名称中的分隔符。"""
+    return unicodedata.normalize("NFKC", name or "").strip()
+
+
+class _BoneNames(dict):
+    """优先用配置原名，再对全身别名统一折叠大小写、分隔符和全半角。
+
+    只有唯一落到某个语义的完整键才允许补匹配。不用子串识别头饰、手捩、IK 或 D 链。
+    """
+    def __init__(self, mapping):
+        super().__init__(mapping)
+        self.folded = {}
+        for name, sid in mapping.items():
+            if not isinstance(name, str):
+                continue
+            key = _name_key(name)
+            if key and self.folded.setdefault(key, sid) != sid:
+                self.folded[key] = None
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return (self.folded.get(_name_key(key)) if key else None) or default
+
+
+def _name_to_sid(defs=None) -> dict:
     """PMX 骨骼名（含别名） -> 语义 ID（配置驱动）。"""
-    defs = load_config_definitions()
+    if defs is None:
+        defs = load_config_definitions()
     mapping: dict = {}
     for sid, info in defs.items():
         mapping.setdefault(info["ja"], sid)
         for alias in info.get("aliases", []):
             mapping.setdefault(alias, sid)
-    return mapping
+    return _BoneNames(mapping)
+
+
+# 左足IK親、左足ＩＫ、FootIK_L 是控制名，MIKU、BIKINI、SPIKE 不是。
+_IK_NAME = re.compile(
+    r"(?<![A-ZＡ-Ｚ])(?:(?:left|right|[lr])?(?:foot|leg|arm|hand|toe))?"
+    r"[IＩ][KＫ](?:foot|leg|arm|hand|toe|parent|target|ctrl)?(?![A-ZＡ-Ｚ])",
+    re.IGNORECASE)
+
+
+def _is_ik(bone) -> bool:
+    return bool(getattr(bone, "flags", 0) & 0x0020 or _IK_NAME.search(_marker_name(bone.name)))
+
+
+def _bone_sid(bone, names):
+    """主名优先，缺失时看译名。角色过滤、Biped 和捩骨驱动必须认作同一根骨。"""
+    sid = names.get(bone.name)
+    if sid is None and getattr(bone, "name_en", ""):
+        sid = names.get(bone.name_en.strip())
+    return sid
+
+
+def _match_humanoid(model, defs):
+    """人形模式和 Biped 采用同一组候选。IK 即使译名与标准骨相同也不能占位。"""
+    name_to_sid = _name_to_sid(defs)
+    matched, seen, conflicts = {}, set(), set()
+    for i, bone in enumerate(model.bones):
+        sid = _bone_sid(bone, name_to_sid)
+        if sid is None or _is_ik(bone) or defs[sid].get("role") in ("control", "morph"):
+            continue
+        if sid in seen:
+            conflicts.add(sid)
+        seen.add(sid)
+        matched[i] = sid
+    if conflicts:
+        # 同一个语义只允许一根源骨占用 Biped。首选配置原名，再选精确别名、
+        # 精确译名和折叠匹配。同级按原 PMX 顺序。其余候选仍保留给冲突检查，
+        # 例如三节脊柱的识别必须能看到重名骨，不能自动拼出有歧义的主链。
+        def priority(i):
+            bone = model.bones[i]
+            sid = matched[i]
+            if bone.name == defs[sid]["ja"]:
+                return 0
+            if bone.name in name_to_sid:
+                return 1
+            translation = getattr(bone, "name_en", "")
+            if translation in name_to_sid and name_to_sid[translation] == sid:
+                return 2
+            return 3 if name_to_sid.get(bone.name) == sid else 4
+        matched = {i: matched[i] for i in sorted(matched, key=priority)}
+    # 有些 PMX 的三节上躯干按「上半身 / 上半身1 / 上半身2」编号。
+    # 只有完整、可验证的主链才让 1 号中间骨使用空出的第三个语义，不能把同名附件收进来。
+    required = {"SPINE_1", "SPINE_2", "NECK"}
+    if (required <= seen and not conflicts.intersection(required) and "SPINE_3" not in seen
+            and "SPINE_3" in defs and defs["SPINE_3"].get("role") not in ("control", "morph")):
+        ids = {sid: i for i, sid in matched.items() if sid in required}
+        mid = getattr(model.bones[ids["SPINE_2"]], "parent_index", -1)
+        if 0 <= mid < len(model.bones) and mid not in matched:
+            bone = model.bones[mid]
+            primary = defs["SPINE_1"]
+            variants = {_name_key(n) + "1" for n in (primary["ja"], *primary.get("aliases", ())) if n}
+            labels = (bone.name, bone.name_en or "")
+            if (bone.parent_index == ids["SPINE_1"] and not _is_ik(bone)
+                    and not any(name_to_sid.get(n) for n in labels)
+                    and any(_name_key(n) in variants for n in labels)
+                    and authored_spine_chain(model, {**matched, mid: "SPINE_3"})):
+                matched[mid] = "SPINE_3"
+                seen.add("SPINE_3")
+    missing = [sid for sid, info in defs.items() if info["cat"] == "required" and sid not in seen]
+    return matched, missing, [defs[sid]["ja"] for sid in sorted(conflicts)]
 
 
 def humanoid_kept_indices(model) -> tuple:
@@ -378,43 +479,57 @@ def humanoid_kept_indices(model) -> tuple:
       - required 骨骼若未被任何 PMX 骨骼命中，列入 missing，由调用方报错；
       - 多个 PMX 骨骼命中同一语义 ID 时，列入 conflicts，由调用方报错。
     """
-    defs = load_config_definitions()
-    name_to_sid = _name_to_sid()
-    matched: dict = {}          # bone index -> semantic id
-    conflict_set: set = set()
-    for i, bone in enumerate(model.bones):
-        sid = name_to_sid.get(bone.name)
-        if sid is None and bone.name_en:
-            sid = name_to_sid.get(bone.name_en.strip())
-        if sid is not None:
-            role = defs[sid].get("role", "skeleton")
-            if role in ("control", "morph"):
-                continue
-            if sid in matched.values():
-                conflict_set.add(sid)
-            matched[i] = sid
+    matched, missing, conflict_names = _match_humanoid(model, load_config_definitions())
     kept = sorted(matched.keys())
     old_to_new = {old: new for new, old in enumerate(kept)}
-    missing = [sid for sid in required_ids() if sid not in matched.values()]
-    conflict_names = [defs[sid]["ja"] for sid in conflict_set]
     return kept, old_to_new, missing, conflict_names
 
 
-def classify_bone_roles(model) -> dict:
+def _referenced_vertices(model):
+    """OBJ 只读有面引用的顶点。独立语义检查也允许仅提供骨骼与权重。"""
+    vertices = getattr(model, "vertices", ())
+    faces = getattr(model, "faces", None)
+    if faces is None:
+        yield from vertices
+        return
+    seen = bytearray(len(vertices))
+    for face in faces:
+        for i in face:
+            if 0 <= i < len(vertices) and not seen[i]:
+                seen[i] = 1
+                yield vertices[i]
+
+
+def _weighted_candidates(model, candidates):
+    """判定可落到 weights.tsv 的正权重。没有待核对的骨时不遍历顶点。"""
+    weighted = set()
+    if not candidates:
+        return weighted
+    for vertex in _referenced_vertices(model):
+        for index, weight in vertex.weights:
+            if index in candidates and round(weight, 6) > 0:
+                weighted.add(index)
+        if len(weighted) == len(candidates):
+            break
+    return weighted
+
+
+def classify_bone_roles(model, biped_mapping=None) -> dict:
     """把每根 PMX 骨骼分类为 skeleton / control / morph。
 
     分类依据（优先级从高到低，且可由 JSON 配置覆盖）：
       1) 配置命中：语义定义里的 role 字段（skeleton/control/morph）。
-      2) IK 标志 (flags & 0x0020) → control（IK 控制骨从不蒙皮）。
+      2) IK 标志或明确的 IK 名称 → control。已有 Biped 目标的骨保留为 skeleton。
       3) 名称模式（日文/英文）：
-         - 含 "IK"                       → control
-         - 含 ダミー/デュミー/物理/剛体/Dummy/dummy → control（物理锚点）
-         - 含 おおよそ/やじるし/矢印/操作中心/センター補助/Ctrl → control（调试/辅助）
+         - 独立 IK 标记或常用肢体 IK 名称   → control
+         - 含 ダミー/デュミー/Dummy/dummy → control（物理锚点）
+         - 物理/剛体/Ctrl 等通用标记仅在无权重时判为 control
+         - 含 おおよそ/やじるし/矢印/操作中心/センター補助 → control（调试/辅助）
          - 含 表情 或 名为 両目        → morph（表情驱动骨，转 Morpher）
       4) 其余 → skeleton（参与变形骨架 / Biped 或 Bone）。
 
-    说明：D 变形骨（足D/ひざD/足首D/足先EX）、扭转骨（腕捩/手捩）、补助骨仍属骨架，
-    保留为 skeleton（腿部权重常落在 D 骨上，丢弃会丢权重）。
+    D 变形骨的归并由 deform_twin_plan 单独判断。扭转骨先归为控制骨，
+    build_plan 再依据真实权重和驱动关系保留需要参与蒙皮的骨。
 
     第 1) 步读的是 `load_config_definitions()` 而不是内置 `DEFINITIONS`：`_name_to_sid()`
     已经按配置文件建了名字表，这里若再读内置表，用户在 JSON 里写的
@@ -423,43 +538,45 @@ def classify_bone_roles(model) -> dict:
     而两边谁也没错到看得出来。
     """
     defs = load_config_definitions()
-    name_to_sid = _name_to_sid()
+    name_to_sid = _name_to_sid(defs)
+    if biped_mapping is None:
+        biped_mapping = biped_targets(model)[0]
+    assigned = {_bone_sid(model.bones[i], name_to_sid)
+                for i, target in biped_mapping.items() if target}
     roles: dict = {}
+    ambiguous = set()
     for i, bone in enumerate(model.bones):
         # 1) 配置 role
-        sid = name_to_sid.get(bone.name)
-        if sid is None and bone.name_en:
-            sid = name_to_sid.get(bone.name_en.strip())
+        sid = _bone_sid(bone, name_to_sid)
         if sid is not None:
             cfg_role = defs[sid].get("role")
             if cfg_role in ("control", "morph"):
                 roles[i] = cfg_role
                 continue
-        # 2) IK 标志
-        if bone.flags & 0x0020:
+        if _is_ik(bone):
             roles[i] = "control"
+            continue
+        # 译名或配置别名可能已认出主关节，不能再凭主名中的 Ctrl 删掉驱动端。
+        # 另一根同语义骨占用 Biped 时，本骨作为独立附件保留自己的蒙皮。
+        if biped_mapping.get(i) or (sid is not None and sid in assigned):
+            roles[i] = "skeleton"
             continue
         # 3) 名称模式
-        nm = bone.name
-        if re.search(r"IK", nm):
+        nm = _marker_name(bone.name)
+        if re.search(r"ダミー|デュミー|Dummy|dummy", nm):
             roles[i] = "control"
             continue
-        if re.search(r"ダミー|デュミー|物理|剛体|Dummy|dummy", nm):
+        if re.search(r"おおよそ|やじるし|矢印|操作中心|センター補助", nm):
             roles[i] = "control"
             continue
-        if re.search(r"おおよそ|やじるし|矢印|操作中心|センター補助|Ctrl", nm):
-            roles[i] = "control"
-            continue
-        # 扭转骨：腕捩/手捩 及其 1/2/3 序号变体。
-        # 它们只做「肘到手之间的扭转分配」，而 Biped 的 UpperArm/Forearm 直接控制
-        # 整段前臂，保留它们只会多出十几根没人动的 Bone（用户明确要求去掉）。
+        # 腕捩/手捩与序号变体先标为控制骨，驱动和蒙皮关系由 twist_plan 识别。
         if "捩" in nm:
             roles[i] = "control"
             continue
         # MMD 的肩部旋转技巧骨：肩P（父）/肩C（子）。
         # 它们成对夹在 上半身2 -> 肩 -> 腕 之间做「肩不跟随手臂」的把戏，
         # 在 Biped 里由 Clavicle 一并负责，属于冗余骨。
-        if re.search(r"肩[PＣC]$", nm):
+        if re.search(r"肩[PC]$", nm):
             roles[i] = "control"
             continue
         # MMD 的根控制骨：全ての親（全体根）/ グルーブ（组根）。
@@ -471,20 +588,41 @@ def classify_bone_roles(model) -> dict:
         if "表情" in nm or nm == "両目":
             roles[i] = "morph"
             continue
+        # 例如「前髪物理A」既有物理代理，也可能是整片头发的唯一变形骨。
+        if re.search(r"物理|剛体|刚体|Ctrl", nm):
+            ambiguous.add(i)
+            roles[i] = "control"
+            continue
+        roles[i] = "skeleton"
+    for i in _weighted_candidates(model, ambiguous):
         roles[i] = "skeleton"
     return roles
 
 
-def measure_forward(model):
+# 左右眼的视线标记不占用 Biped 关节，但与配置骨共用别名、全半角及冲突优先级。
+_EYE_MARKERS = {name: {"ja": name, "cat": "optional"}
+                for name in ("左目先", "左目", "右目先", "右目")}
+
+
+def measure_forward(model, mapping=None):
     """实测角色朝向（Max 坐标系下的水平单位向量）。
 
     优先用「目先 - 目」（视线方向最可靠），其次「つま先 - 足首」（脚尖方向）。
     水平分量一律由 `coords.horizontal` 给出，避免手性约定在这里再抄一遍。
     返回 None 表示无法判断。
     """
-    bones = {bone.name: bone for bone in model.bones}
+    # 从已经选中的脚踝和脚趾取轴。独立测量时只跑语义匹配，避免递归进入左右校正。
+    if mapping is None:
+        matched, _, _ = _match_humanoid(model, load_config_definitions())
+        mapping = {i: biped_name(sid) for i, sid in matched.items()}
+    bones = {}
+    eye_marks, _, _ = _match_humanoid(model, _EYE_MARKERS)
+    for i, marker in eye_marks.items():
+        bones.setdefault(marker, model.bones[i])
+    for i, target in mapping.items():
+        bones.setdefault(target, model.bones[i])
     candidates = (("左目先", "左目"), ("右目先", "右目"),
-                  ("左つま先", "左足首"), ("右つま先", "右足首"))
+                  ("Bip001 L Toe0", "Bip001 L Foot"), ("Bip001 R Toe0", "Bip001 R Foot"))
     for tip_name, base_name in candidates:
         tip = bones.get(tip_name)
         base = bones.get(base_name)
@@ -518,7 +656,7 @@ def _lr_is_mirrored(model, mapping: dict) -> bool:
     的镜像，几何左右与标签恒相反 —— 那是在用交换掩盖手性错误。手性改对（见
     `mmd2max/coords.py`）之后，这段只剩「模型自身命名不规范」的兜底作用。
     """
-    forward = measure_forward(model)
+    forward = measure_forward(model, mapping)
     if forward is None:
         return False
     fx, fy = forward
@@ -531,12 +669,9 @@ def _lr_is_mirrored(model, mapping: dict) -> bool:
             break
     if left_idx is None:
         return False
-    # 参考中心：优先 センター，否则取所有被映射骨的平均
-    center = None
-    for bone in model.bones:
-        if bone.name == "センター":
-            center = bone.position
-            break
+    # CENTER 占用 Bip001，ROOT 不参与映射。用同一根胜出的中心骨，避免译名漏判。
+    center = next((model.bones[i].position for i, target in mapping.items()
+                   if target == "Bip001"), None)
     if center is None:
         pts = [model.bones[i].position for i in mapping]
         if not pts:
@@ -610,25 +745,14 @@ def biped_targets(model) -> tuple:
       - 只有能解析出 Biped 节点名的语义才进入 mapping，其余骨骼保持为附属 Bone。
     """
     defs = load_config_definitions()
-    name_to_sid = _name_to_sid()
-    matched: dict = {}
-    conflict_set: set = set()
-    for i, bone in enumerate(model.bones):
-        sid = name_to_sid.get(bone.name)
-        if sid is None and bone.name_en:
-            sid = name_to_sid.get(bone.name_en.strip())
-        if sid is not None:
-            role = defs[sid].get("role", "skeleton")
-            if role in ("control", "morph"):
-                continue
-            if sid in matched.values():
-                conflict_set.add(sid)
-            matched[i] = sid
+    matched, missing, conflict_names = _match_humanoid(model, defs)
     mapping: dict = {}
-    for index, sid in sorted(matched.items()):
+    claimed = set()
+    for index, sid in matched.items():
         target = biped_name(sid)
-        if target and sid != "ROOT":
+        if target and sid != "ROOT" and target not in claimed:
             mapping[index] = target
+            claimed.add(target)
     # 躯干链去重（见 _dedupe_torso_chain）：避免 Pelvis / Spine 完全重叠
     mapping = _dedupe_torso_chain(model, matched, mapping)
     # 左右自动校正：若「左右标签」与几何左右相反，交换 L/R，
@@ -637,9 +761,7 @@ def biped_targets(model) -> tuple:
         mapping = {i: _swap_lr(t) for i, t in mapping.items()}
     # 手指编号压紧（模型可能不是 5 指，如本模型只有 3 指）
     mapping = _compact_fingers(mapping)
-    missing = [sid for sid in required_ids() if sid not in matched.values()]
-    conflict_names = [defs[sid]["ja"] for sid in conflict_set]
-    return mapping, missing, conflict_names
+    return dict(sorted(mapping.items())), missing, conflict_names
 
 
 def node_name(biped_target, bone_name: str) -> str:
@@ -660,69 +782,128 @@ CENTER_CHAIN_SIDS = ("WAIST", "LOWER_BODY", "SPINE_1", "SPINE_2")
 CENTER_CHAIN_TARGETS = ("Bip001 Pelvis", "Bip001 Spine", "Bip001 Spine1", "Bip001 Spine2")
 
 
-def _center_chain_plan(model) -> tuple:
+def authored_spine_chain(model, matched=None) -> tuple:
+    """只识别贯穿三根上半身骨到颈根的、非退化的真实变形链。
+
+    上半身3 有时插在 1 和 2 之间。要求高度顺序与父链一致，排除并行辅助骨、
+    重名骨、短桩和急转折，避免把附件塞进 Biped 的主干。
+    """
+    if matched is None:
+        matched, _, _ = _match_humanoid(model, load_config_definitions())
+    found = {}
+    for index, sid in matched.items():
+        if sid not in ("SPINE_1", "SPINE_2", "SPINE_3", "NECK"):
+            continue
+        if sid in found:
+            return ()
+        found[sid] = index
+    if len(found) != 4:
+        return ()
+    ordered = sorted(found.values(), key=lambda i: model.bones[i].position[1])
+    if ordered[0] != found["SPINE_1"] or ordered[-1] != found["NECK"]:
+        return ()
+    length = model.bones[ordered[-1]].position[1] - model.bones[ordered[0]].position[1]
+    helpers = set()
+    for parent, child in zip(ordered, ordered[1:]):
+        start = model.bones[parent].position
+        end = model.bones[child].position
+        x, y, z = (b - a for a, b in zip(start, end))
+        if y <= 0.1 * length or math.hypot(x, z) > y * math.tan(math.radians(25)):
+            return ()
+        # 只跨过同轴、单子级的无驱动空辅助，不跨过标准关节、IK 和物理链。
+        cursor = model.bones[child].parent_index
+        max_y = end[1]
+        while cursor != parent:
+            if not 0 <= cursor < len(model.bones) or cursor in matched or cursor in helpers:
+                return ()
+            node = model.bones[cursor]
+            if _is_ik(node) or getattr(node, "flags", 0) & 0x2310:
+                return ()
+            p = node.position
+            if not start[1] <= p[1] <= max_y:
+                return ()
+            t = (p[1] - start[1]) / y
+            if math.hypot(p[0] - start[0] - t*x, p[2] - start[2] - t*z) > 0.1 * y:
+                return ()
+            helpers.add(cursor)
+            cursor, max_y = node.parent_index, p[1]
+    if helpers:
+        if not hasattr(model, "vertices") or not hasattr(model, "rigid_bodies"):
+            return ()
+        if sum(b.parent_index in helpers for b in model.bones) != len(helpers):
+            return ()
+        if any(rb.bone_index in helpers for rb in model.rigid_bodies):
+            return ()
+        if any(getattr(b, "inherit_parent_index", -1) in helpers or
+               getattr(b, "ik_target_index", -1) in helpers for b in model.bones):
+            return ()
+        if any(item[0] in helpers for morph in getattr(model, "morphs", ())
+               if morph.morph_type == 2 for item in morph.items):
+            return ()
+        if _weighted_candidates(model, helpers):
+            return ()
+    return tuple(ordered[:3])
+
+
+def _center_chain_plan(model, matched=None) -> tuple:
     """返回 (被并掉的躯干骨原始序号集合, 保留并排序的躯干骨原始序号列表)。
 
-    只处理 WAIST / LOWER_BODY / SPINE_1 / SPINE_2 四级；按高度（1cm 量化）
-    升序，同高时按 CENTER_CHAIN_SIDS 的顺序（腰在最前，它是身体根）。
+    腰优先占用骨盆，无腰时下半身代替；若两者都缺，保留骨盆空位。
+    相邻骨的去重阈值仅用跨度比例，不依赖作者选的 PMX 单位。
     """
-    name_to_sid = _name_to_sid()
-    defs = load_config_definitions()
-    found: dict = {}
-    for i, bone in enumerate(model.bones):
-        sid = name_to_sid.get(bone.name)
-        if sid is None and bone.name_en:
-            sid = name_to_sid.get(bone.name_en.strip())
-        if sid not in CENTER_CHAIN_SIDS:
-            continue
-        if defs.get(sid, {}).get("role") in ("control", "morph"):
-            continue
-        found.setdefault(sid, i)
+    if matched is None:
+        matched, _, _ = _match_humanoid(model, load_config_definitions())
+    found = {}
+    for index, sid in matched.items():
+        if sid in CENTER_CHAIN_SIDS + ("LEG_UPPER_L", "LEG_UPPER_R"):
+            found.setdefault(sid, index)
+    left = found.pop("LEG_UPPER_L", None)
+    right = found.pop("LEG_UPPER_R", None)
     if not found:
         return set(), []
 
-    order = {sid: rank for rank, sid in enumerate(CENTER_CHAIN_SIDS)}
-    entries = []
-    for sid, idx in found.items():
-        height = round(model.bones[idx].position[1], 2)   # 1cm 量化，压掉浮点噪声
-        entries.append((height, order[sid], idx))
-    entries.sort()
+    root = found.get("WAIST", found.get("LOWER_BODY"))
+    pos = {idx: model.bones[idx].position for idx in found.values()}
+    # 无腰或腰控制点高于腹部时，不应按这个控制点裁掉下方变形骨。
+    # 只有导出侧也能按两髋落位时，才用同一个髋中点判断是否真的重合。
+    if (root is not None and "SPINE_1" in found and left is not None and right is not None
+            and ("WAIST" not in found or pos[root][1] >= pos[found["SPINE_1"]][1])):
+        a, b = model.bones[left].position, model.bones[right].position
+        hip = tuple((u + v) * 0.5 for u, v in zip(a, b))
+        if a != b and hip[1] < pos[found["SPINE_1"]][1]:
+            pos[root] = hip
 
-    kept: list = []
-    dropped: set = set()
-    for _h, _o, idx in entries:
+    order = {found[sid]: rank for rank, sid in enumerate(CENTER_CHAIN_SIDS) if sid in found}
+    # 上半身2 和 3 的编号可能互换。先验证父链，再按真正的最高点计算去重跨度。
+    native = authored_spine_chain(model, matched)
+    heights = [p[1] for p in pos.values()]
+    if native:
+        # 只有经过验证的三段主链才能将颈根作为上端，跨度包含其最长的胸段。
+        neck = next(i for i, sid in matched.items() if sid == "NECK")
+        heights.append(model.bones[neck].position[1])
+    span = max(heights) - min(heights)
+    kept = [root] if root is not None else []
+    dropped = set()
+    for idx in sorted(pos, key=lambda i: (pos[i][1], order[i])):
+        if idx == root:
+            continue
         if kept:
-            prev = model.bones[kept[-1]].position
-            pos = model.bones[idx].position
-            if sum((pos[k] - prev[k]) ** 2 for k in range(3)) < 1e-6:
-                dropped.add(idx)
+            prev = kept[-1]
+            if math.dist(pos[prev], pos[idx]) <= 0.03 * span:
+                # 同点的下半身与上半身，保留真正驱动胸腹的上半身；骨盆不参与替换。
+                if prev != root and order[prev] < order[idx]:
+                    dropped.add(kept.pop())
+                else:
+                    dropped.add(idx)
+                    continue
+            elif pos[idx][1] <= pos[prev][1]:
+                # 有实际间距的横向、反向支骨保留为附件；不让脊柱折返。
                 continue
         kept.append(idx)
 
-    # 第二道去重：相邻躯干骨「过近」而非完全重合时，Biped 脊柱链也会出现退化段。
-    # 林尼实测：下半身(Y=12.28) 与 上半身(Y=12.35) 只差 0.07 PMX 单位，旧阈值(1e-6)
-    # 放不过，于是 下半身→Bip001 Spine 直接压在 上半身→Bip001 Spine1 上，Spine 段
-    # 在 Max 里只有 0.53cm（≈0.07×scale）。阈值取整条中轴跨度的 3%（MMD 模型尺度
-    # 一致，约 1~1.5cm）：既吃掉退化段，又不误删真正有间距的骨。退化段里保留「更靠上
-    # 的那根」（上半身 是主胸腔骨，下半身 是被挤进来的冗余骨），但永远不删最底下的
-    # 腰/WAIST —— 它是 Pelvis 根，删了中轴就没根、整条脊柱链塌掉。
-    if len(kept) >= 2:
-        positions = [model.bones[k].position for k in kept]
-        span = 0.0
-        for k in range(1, len(positions)):
-            span = max(span, positions[k][1] - positions[0][1])
-        span = max(span, 1e-6)
-        thr2 = max(0.05, 0.03 * span)
-        final_kept: list = [kept[0]]  # 保护最低（Pelvis 根）
-        for k in range(1, len(kept)):
-            cur = model.bones[kept[k]].position
-            nxt = model.bones[kept[k + 1]].position if k + 1 < len(kept) else None
-            if nxt is not None and \
-                    sum((cur[j] - nxt[j]) ** 2 for j in range(3)) ** 0.5 < thr2:
-                dropped.add(kept[k])  # 过近 → 删「靠下这根」，保留靠上那根
-                continue
-            final_kept.append(kept[k])
-        kept = final_kept
+    first = int(root is not None)
+    if native and kept[first:] == [found.get("SPINE_1"), found.get("SPINE_2")]:
+        kept[first:] = native
     return dropped, kept
 
 
@@ -735,19 +916,23 @@ def dropped_torso_indices(model) -> set:
     return _center_chain_plan(model)[0]
 
 
-_TOE_EX_RE = re.compile(r"(足先EX|つま先EX)")
+_TOE_EX_RE = re.compile(r"(?:[左右LR][_. -]?)?(?:足先|つま先)EX(?:[_. -]?[LR])?", re.IGNORECASE)
 
 
-def dropped_toe_ex_indices(model) -> set:
-    """脚趾 EX 辅助骨（左/右足先EX 及其整段子链）的原始骨序号。
+def dropped_toe_ex_indices(model, biped_mapping=None) -> set:
+    """脚趾 EX 标记骨和它的空辅助末端，返回原始骨序号。
 
-    为什么删：MMD 用 足先EX 弯脚趾，它就在 つま先 前方几厘米；Max 端 Biped 的
-    Toe0 已按鞋长撑满整个鞋头，这两根骨会重叠在鞋头里（用户反馈「多余，直接删掉」）。
-    删除是安全的：蒙皮权重与物理刚体都按父链向上归并到最近的保留骨
-    （つま先 / 足首），不丢顶点权重、也不产生悬空刚体。
+    EX 自身的权重由标准足骨承接。它的子级里可能还有 Biped 趾骨、鞋带、
+    鞋结刚体或实际参与蒙皮的链，不能连同标记一起删掉。
     """
-    roots = [i for i, bone in enumerate(model.bones)
-             if _TOE_EX_RE.search(bone.name or "")]
+    roots = {i for i, bone in enumerate(model.bones)
+             if _TOE_EX_RE.fullmatch(_marker_name(bone.name))
+             and not _is_ik(bone)}
+    if not roots:
+        return set()
+    if biped_mapping is None:
+        biped_mapping = biped_targets(model)[0]
+    roots = {i for i in roots if not biped_mapping.get(i)}
     if not roots:
         return set()
     children: dict = {}
@@ -762,6 +947,26 @@ def dropped_toe_ex_indices(model) -> set:
             continue
         dropped.add(node)
         stack.extend(children.get(node, []))
+    descendants = dropped - roots
+    if descendants:
+        protected = _weighted_candidates(model, descendants)
+        protected.update(rb.bone_index for rb in getattr(model, "rigid_bodies", ()))
+        protected.update(i for i in descendants if biped_mapping.get(i) or _is_ik(model.bones[i]))
+        protected &= descendants
+        # 真实附件以下的辅助末端仍由 keep_guides 决定，不属于 EX 的空链。
+        stack = list(protected)
+        while stack:
+            i = stack.pop()
+            if i not in dropped or i in roots:
+                continue
+            dropped.remove(i)
+            stack.extend(children.get(i, ()))
+        # 同时保留有效末端到 EX 之间的中间轴，避免鞋带绕踝关节转。
+        for child in protected:
+            i = model.bones[child].parent_index
+            while i in dropped and i not in roots:
+                dropped.remove(i)
+                i = model.bones[i].parent_index
     return dropped
 
 
@@ -769,8 +974,41 @@ def dropped_toe_ex_indices(model) -> set:
 # 标准骨（左足/左ひざ/左足首）留着做 IK 与运动，网格权重却全落在同位的
 # 左足D/左ひざD/左足首D 上。林尼实测：标准腿骨 4 根权重合计 0，D 链 + 足先EX
 # 承担了两条腿的全部 12772 个顶点。
-_DEFORM_TWIN_SUFFIXES = ("D", "Ｄ")
-_TWIN_HEAD_EPS2 = 1e-6   # PMX 单位平方；同位骨通常逐字相同，只留浮点余量
+_DEFORM_TWIN_SUFFIX = "D"
+_TWIN_HEAD_EPS = 1e-3  # PMX 单位；保持原本 1e-6 的平方距离上限
+_TWIN_DRIFT_FRACTION = 0.001
+
+
+def _inherits_rotation(bone, source):
+    return (source >= 0 and bool(getattr(bone, "flags", 0) & 0x0100)
+            and getattr(bone, "inherit_parent_index", -1) == source
+            and abs(getattr(bone, "inherit_weight", 0.0) - 1.0) <= 1e-5)
+
+
+def _matches_twin_head(model, bone, twin, spans):
+    """普通 D 同位判断不变。超出精度误差时需要同名、全量旋转继承和同源父链。"""
+    standard = model.bones[twin]
+    distance = math.dist(bone.position, standard.position)
+    if distance <= _TWIN_HEAD_EPS:
+        return True
+    if not _inherits_rotation(bone, twin):
+        return False
+    if bone.parent_index != standard.parent_index:
+        if bone.parent_index < 0 or standard.parent_index < 0:
+            return False
+        parent = model.bones[bone.parent_index]
+        source = model.bones[standard.parent_index]
+        expected_parent = _marker_name(source.name)
+        if not (_inherits_rotation(parent, standard.parent_index)
+                and _marker_name(parent.name) == expected_parent + _DEFORM_TWIN_SUFFIX):
+            return False
+        # 独立附件即使借用了父级旋转，也不能凭近似命名冒充另一条变形链。
+        if math.dist(parent.position, source.position) > max(
+                _TWIN_HEAD_EPS, _TWIN_DRIFT_FRACTION * spans.get(standard.parent_index, 0.)):
+            return False
+    # 一点导入舍入漂移不应整条腿失绑。只宽容本段长度的千分之一，
+    # 未量到标准肢段时仍沿用严格同位判断。
+    return distance <= _TWIN_DRIFT_FRACTION * spans.get(twin, 0.0)
 
 
 def deform_twin_plan(model, biped_mapping: dict | None) -> tuple[dict[int, int], set[int]]:
@@ -783,37 +1021,55 @@ def deform_twin_plan(model, biped_mapping: dict | None) -> tuple[dict[int, int],
 
     为什么既认名字又认坐标：只按「名字以 D 结尾」会把スカートD 这类无关骨卷进来；
     只按「坐标重合」会把恰好从腰部长出的裙摆根骨当成腰的副本。两条同时成立
-    （`名字去掉 D == 某根 Biped 骨的名字` 且 `head 逐字重合`）才认。
+    （`名字去掉 D == 某根 Biped 骨的名字` 且 `head 同位`）才认。
+    真正继承了对应标准骨全部旋转的副本，允许同源肢段内的微小位置误差。
 
-    子链顺着父链的目标走：足先EX 挂在 足首D 下面，D 链删掉之后若不重定向，
-    它的权重会沿父链归并到「下半身」= Bip001 Spine，鞋头就跟着腰转。
+    同时处理明确要合并的足先 EX 子链。鞋带、裤脚等挂在 D 骨下的独立附件
+    保留自己的节点、权重和刚体，导出时只把它们的父级接回对应的标准骨。
     """
     mapping = biped_mapping or {}
-    canon: dict[str, int] = {}
+    canon: dict[str, int | None] = {}
+    by_target = {}
     for i, target in mapping.items():
         if target:
-            canon.setdefault(model.bones[i].name, i)
-
-    children: dict[int, list[int]] = {}
-    for i, bone in enumerate(model.bones):
-        if bone.parent_index >= 0:
-            children.setdefault(bone.parent_index, []).append(i)
+            name = _marker_name(model.bones[i].name)
+            canon[name] = i if name not in canon else None
+            by_target[target] = i if target not in by_target else None
+    spans = {}
+    for src, dst in biped_chain_pairs():
+        start, end = by_target.get(src), by_target.get(dst)
+        if start is None or end is None:
+            continue
+        length = math.dist(model.bones[start].position, model.bones[end].position)
+        for index in (start, end):
+            spans[index] = max(length, spans.get(index, 0.0))
 
     redirect: dict[int, int] = {}
     for i, bone in enumerate(model.bones):
         if mapping.get(i):
             continue
-        nm = bone.name or ""
-        if not nm.endswith(_DEFORM_TWIN_SUFFIXES):
+        nm = _marker_name(bone.name)
+        if not nm.endswith(_DEFORM_TWIN_SUFFIX) or _is_ik(bone):
             continue
         twin = canon.get(nm[:-1])
-        if twin is None:
+        if twin is None or not _matches_twin_head(model, bone, twin, spans):
             continue
-        a, b = bone.position, model.bones[twin].position
-        if sum((a[k] - b[k]) ** 2 for k in range(3)) > _TWIN_HEAD_EPS2:
+        # 除直属祖先外还要沿已接受的重定向查一次，否则两段 D 交叉可能合成环。
+        ancestor = model.bones[twin].parent_index
+        visited = set()
+        while 0 <= ancestor < len(model.bones) and ancestor not in visited:
+            visited.add(ancestor)
+            ancestor = redirect.get(ancestor, model.bones[ancestor].parent_index)
+        if i in visited:
             continue
         redirect[i] = twin
 
+    # 只有明确被剔除的足先 EX 链可继承 D 骨的转移目标。普通附件即使
+    # 原父是 D 骨，也不能据此认定附件本身是人形骨的副本。
+    children: dict[int, list[int]] = {}
+    if redirect:
+        for i in dropped_toe_ex_indices(model, mapping):
+            children.setdefault(model.bones[i].parent_index, []).append(i)
     stack = list(redirect)
     while stack:
         parent = stack.pop()
@@ -886,18 +1142,22 @@ def _dedupe_torso_chain(model, matched: dict, mapping: dict) -> dict:
       3. 剩下的骨干按顺序重新分配 Pelvis / Spine / Spine1 / Spine2，
          这样 Pelvis(72.04) 上面就真的接着 Spine(83.96)，不再重叠。
     """
-    dropped, kept = _center_chain_plan(model)
-    if not kept and not dropped:
-        return mapping
-
+    _, kept = _center_chain_plan(model, matched)
+    # 只重建中轴的映射。重名骨仍上报冲突，不能因保留旧映射而多出假 Spine2。
     result = dict(mapping)
-    for idx in dropped:
-        result.pop(idx, None)
-    for i, idx in enumerate(kept):
-        if i < len(CENTER_CHAIN_TARGETS):
-            result[idx] = CENTER_CHAIN_TARGETS[i]
-        else:
-            result.pop(idx, None)
+    seen = set()
+    for idx, target in mapping.items():
+        sid = matched[idx]
+        if sid in CENTER_CHAIN_SIDS and idx not in kept:
+            result.pop(idx)
+        if sid in ("NECK", "HEAD"):
+            if sid in seen:
+                result.pop(idx)
+            seen.add(sid)
+    has_pelvis = kept and matched[kept[0]] in ("WAIST", "LOWER_BODY")
+    targets = CENTER_CHAIN_TARGETS if has_pelvis else CENTER_CHAIN_TARGETS[1:]
+    for idx, target in zip(kept, targets):
+        result[idx] = target
     return result
 
 

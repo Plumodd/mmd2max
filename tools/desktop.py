@@ -322,16 +322,23 @@ SPECIAL_KEYS = {
 
 
 def press_keys(names: str) -> None:
+    keys = []
     for name in names.split("+"):
         key = name.strip().upper()
         vk = SPECIAL_KEYS.get(key)
-        if vk is None and len(key) == 1:
+        if vk is None and len(key) == 1 and key.isascii() and key.isalnum():
             vk = ord(key)
         if vk is None:
-            continue
-        keybd_event(vk, 0, 0, 0)
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.05)
+            raise ValueError(f"未知按键：{name!r}")
+        keys.append(vk)
+    down = []
+    try:
+        for vk in keys:
+            keybd_event(vk, 0, 0, 0)
+            down.append(vk)
+    finally:
+        for vk in reversed(down):
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
 
 def _class_name(hwnd: int) -> str:
@@ -397,28 +404,37 @@ def set_clipboard(text: str) -> bool:
     global_unlock = ctypes.windll.kernel32.GlobalUnlock
     global_unlock.restype = ctypes.c_int
     global_unlock.argtypes = [ctypes.c_void_p]
+    global_free = ctypes.windll.kernel32.GlobalFree
+    global_free.argtypes = [ctypes.c_void_p]
+    global_free.restype = ctypes.c_void_p
     set_clipboard_data = ctypes.windll.user32.SetClipboardData
     set_clipboard_data.restype = ctypes.c_void_p
     set_clipboard_data.argtypes = [ctypes.c_uint, ctypes.c_void_p]
 
-    if not user32.OpenClipboard(0):
+    encoded = text.encode("utf-16-le") + b"\x00\x00"
+    handle = global_alloc(0x0042, len(encoded))
+    if not handle:
         return False
     try:
-        user32.EmptyClipboard()
-        encoded = text.encode("utf-16-le") + b"\x00\x00"
-        handle = global_alloc(0x0042, len(encoded))
-        if not handle:
-            return False
         pointer = global_lock(handle)
         if not pointer:
             return False
-        ctypes.memmove(pointer, encoded, len(encoded))
-        global_unlock(handle)
-        if not set_clipboard_data(CF_UNICODETEXT, handle):
+        try:
+            ctypes.memmove(pointer, encoded, len(encoded))
+        finally:
+            global_unlock(handle)
+        if not user32.OpenClipboard(0):
             return False
+        try:
+            if not user32.EmptyClipboard() or not set_clipboard_data(CF_UNICODETEXT, handle):
+                return False
+            handle = None  # 成功后所有权已交给系统。
+            return True
+        finally:
+            user32.CloseClipboard()
     finally:
-        user32.CloseClipboard()
-    return True
+        if handle:
+            global_free(handle)
 
 
 def paste() -> None:
@@ -428,11 +444,13 @@ def paste() -> None:
     keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0)
 
 
-def paste_text(text: str) -> None:
+def paste_text(text: str) -> bool:
     """把文本放到剪贴板后按 Ctrl+V 输入，避免逐字符敲击导致的编码与输入法问题。"""
-    set_clipboard(text)
+    if not set_clipboard(text):
+        return False
     time.sleep(0.08)
     paste()
+    return True
 
 
 def main(argv: list[str]) -> int:
@@ -484,8 +502,10 @@ def main(argv: list[str]) -> int:
         print(f"BM_CLICK hwnd={target['hwnd']} label={target['text']!r} result={ok}")
         return 0 if ok else 3
     if command == "paste":
-        paste_text(argv[2])
-        return 0
+        if paste_text(argv[2]):
+            return 0
+        print("无法写入剪贴板，已取消粘贴。", file=sys.stderr)
+        return 1
     if command == "window":
         width, height, ok = capture_window(int(argv[2]), argv[3])
         print(f"window {width}x{height} printWindow={ok} -> {argv[3]}")
@@ -502,7 +522,11 @@ def main(argv: list[str]) -> int:
         type_text(argv[2])
         return 0
     if command == "keys":
-        press_keys(argv[2])
+        try:
+            press_keys(argv[2])
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         return 0
     print(__doc__)
     return 1

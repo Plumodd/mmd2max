@@ -2,7 +2,8 @@
 
 Parses the sections this pipeline actually consumes: vertices, faces, textures,
 materials, bones, morphs (all types, for stream alignment), display frames
-(skipped but byte-accurate), rigid bodies and joints.
+(skipped but byte-accurate), rigid bodies and joints. Non-empty PMX 2.1
+soft body sections are unsupported and reported explicitly.
 
 Bone morph offsets carry a **vec4 quaternion** rotation (PMX 2.0/2.1 spec,
 cross-checked against felixjones' spec and the Go/Blender PMX implementations).
@@ -59,6 +60,8 @@ class Material:
     sphere_index: int
     sphere_mode: int
     index_count: int
+    toon_shared: bool = True
+    toon_index: int = -1
 
 
 @dataclass
@@ -89,6 +92,8 @@ class Bone:
     # 靠它跟随 おっぱい調整 控制器；本管线此前把这一列读出来就丢弃，导致 Max 侧完全
     # 不知道这些骨要跟控制器 —— 这就是「有些骨没绑上」的根因。-1 = 无外部亲。
     external_parent: int = -1
+    ik_links: tuple[int, ...] | None = None
+    ik_limits: tuple[tuple | None, ...] | None = None
 
     @property
     def has_local_axis(self) -> bool:
@@ -151,7 +156,7 @@ class RigidBody:
 
 @dataclass
 class Joint:
-    """PMX 物理关节（6DOF 弹簧约束）。"""
+    """PMX 物理关节。2.1 各关节类型共用同一布局，刚体端点 -1 表示未关联。"""
     name: str
     name_en: str
     joint_type: int
@@ -283,12 +288,19 @@ def load_pmx(path: str | Path) -> PMXModel:
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise PMXError(f"找不到 PMX 文件：{source}")
+    warnings: list = []
     with source.open("rb") as stream:
         r = Reader(stream)
-        if r.read(4) != b"PMX ":
+        signature = r.read(4)
+        if signature[:3] == b"Pmd":
+            raise PMXError("这是 PMD 文件。请先将模型另存为 PMX 2.0 或 2.1，不能只改扩展名。")
+        if signature != b"PMX ":
             raise PMXError("不是有效的 PMX 文件（文件头必须为 'PMX '）")
         version = r.f32()
-        if not (2.0 <= version <= 2.11):
+        # 按 float32 存下的 2.1 读回为 2.0999999046，不能直接用 >= 2.1 分流。
+        if math.isclose(version, 2.1, abs_tol=1e-6):
+            version = 2.1
+        elif version != 2.0:
             raise PMXError(f"仅支持 PMX 2.0/2.1，当前版本为 {version}")
         globals_count = r.u8()
         if globals_count != 8:
@@ -403,10 +415,7 @@ def load_pmx(path: str | Path) -> PMXModel:
             sphere_index = r.index(header.texture_index_size, True)
             sphere_mode = r.u8()
             toon_shared = r.u8()
-            if toon_shared:
-                r.u8()
-            else:
-                r.index(header.texture_index_size, True)
+            toon_index = r.u8() if toon_shared else r.index(header.texture_index_size, True)
             r.text(encoding)  # Memo.
             mat_indices = _count(r, "材质面索引")
             if mat_indices % 3:
@@ -417,7 +426,7 @@ def load_pmx(path: str | Path) -> PMXModel:
             materials.append(Material(
                 mat_name, mat_name_en, diffuse, specular, specular_power,
                 ambient, draw_flags, texture_index, sphere_index, sphere_mode,
-                mat_indices,
+                mat_indices, bool(toon_shared), toon_index,
             ))
         if material_index_total != index_count:
             raise PMXError(
@@ -458,16 +467,15 @@ def load_pmx(path: str | Path) -> PMXModel:
             ik_target_index = -1
             ik_iterations = 0
             ik_angle_limit = 0.0
+            links, limits = [], []
             if flags & 0x0020:
                 ik_target_index = r.index(header.bone_index_size, True)
                 ik_iterations = r.i32()
                 ik_angle_limit = r.f32()
                 for _ in range(_count(r, "IK 链接", 100_000)):
-                    r.index(header.bone_index_size, True)
+                    links.append(r.index(header.bone_index_size, True))
                     limited = r.u8()
-                    if limited:
-                        r.vec3()
-                        r.vec3()
+                    limits.append((r.vec3(), r.vec3()) if limited else None)
             if not _finite(position):
                 raise PMXError(f"骨骼「{bone_name}」坐标含非法值（NaN/Inf）")
             if not _all_finite((tail_offset, inherit_weight, ik_angle_limit)):
@@ -484,6 +492,8 @@ def load_pmx(path: str | Path) -> PMXModel:
                 tail_index, tail_offset, inherit_parent_index, inherit_weight,
                 ik_target_index, ik_iterations, ik_angle_limit,
                 fixed_axis, local_x, local_z, external_parent,
+                tuple(links) if flags & 0x0020 else None,
+                tuple(limits) if flags & 0x0020 else None,
             ))
 
         bone_count = len(bones)
@@ -495,29 +505,26 @@ def load_pmx(path: str | Path) -> PMXModel:
         # 骨骼索引边界与父链环检测
         _validate_bone_hierarchy(bones)
 
-        # ---- 段顺序：骨骼 → 变形 → 显示枠 → 刚体 → 关节 ----
+        # ---- 段顺序：骨骼 → 变形 → 显示枠 → 刚体 → 关节 → 软体（2.1）----
         morphs, rigid_bodies, joints = _parse_tail(
-            r, stream, source.stat().st_size, header, bone_count)
+            r, stream, source.stat().st_size, header, bone_count, warnings)
+        _validate_morph_targets(morphs, len(vertices), bone_count, len(materials),
+                                len(rigid_bodies))
 
     if len({bone.name for bone in bones}) != len(bones):
         raise PMXError("PMX 中存在重名骨骼；为避免 FBX/3ds Max 权重错绑，请先修正重名骨骼")
 
-    warnings: list = []
     if unbound:
         warnings.append(f"{unbound} 个顶点在 PMX 中无绑定骨骼，已兜底绑定到 0 号骨骼。")
     if "SDEF" in deform_types:
-        warnings.append("模型含 SDEF 顶点：本工具按近似线性混合蒙皮(LBS)处理，"
-                        "肩/肘/腕的旋转中心与体积保真会丢失。")
-    if "QDEF" in deform_types:
-        warnings.append("模型含 QDEF 顶点：本工具按近似线性混合蒙皮(LBS)处理，"
-                        "双四元数的抗糖纸效应会丢失。")
+        warnings.append("模型含 SDEF 顶点，已保留蒙皮类型和骨骼权重，未保留 C/R0/R1 参数。")
     return PMXModel(name, name_en, header, vertices, faces, textures, materials,
                     bones, morphs, rigid_bodies, joints, source, deform_types, warnings)
 
 
 def _parse_tail(r: Reader, stream: BinaryIO, file_size: int,
-                header: Header, bone_count: int):
-    """解析 PMX 尾部（变形 → 显示枠 → 刚体 → 关节），并用「末尾不变式」验收。
+                header: Header, bone_count: int, warnings=None):
+    """解析 PMX 尾部，校验每个版本最后一段与文件末尾对齐。
 
     为什么要有这条判据：尾部各段全是变长结构，任何一段的字段宽度读错，后面所有段
     就跟着错位，而报错往往落在离真正错误很远的位置（比如「关节数量非法」），排查
@@ -529,6 +536,17 @@ def _parse_tail(r: Reader, stream: BinaryIO, file_size: int,
     _parse_display_frames(r, header)
     rigid_bodies = _parse_rigid_bodies(r, header, bone_count)
     joints = _parse_joints(r, header, len(rigid_bodies))
+    if header.version == 2.1:
+        # PMX 2.1 规格在 Joint 段后追加 int32 个数。与 nanoem 的
+        # nanoemModelParsePMX 一致，兼容恰好在关节段结束的旧导出器。
+        # 只要还有一个字节，就必须有完整计数，不能吞掉截断或尾随垃圾。
+        if stream.tell() == file_size:
+            if warnings is not None:
+                warnings.append("PMX 2.1 文件省略了软体计数，已按无软体的旧格式读取。")
+        else:
+            soft_count = _count(r, "软体")
+            if soft_count:
+                raise PMXError(f"暂不支持 PMX 2.1 软体（Soft Body），文件声明了 {soft_count} 个。")
     position = stream.tell()
     if position != file_size:
         raise PMXError(
@@ -550,7 +568,7 @@ def _parse_morphs(r: Reader, header: Header) -> list:
       8 material: material_index(material_index_size) + op(u8)
                   + diffuse(vec4)+specular(vec3)+specpow(f32)+ambient(vec3)
                   + edge_color(vec4)+edge_size(f32)+tex_tint(vec4)+sph_tint(vec4)+toon_tint(vec4)
-      9 flip    : rigid_index(rigid_index_size) + local_flag(u8)        (PMX 2.1)
+      9 flip    : morph_index(morph_index_size) + value(f32)           (PMX 2.1)
       10 impulse : rigid_index(rigid_index_size) + local_flag(u8) + velocity(vec3) + torque(vec3)
     """
     out: list = []
@@ -562,11 +580,13 @@ def _parse_morphs(r: Reader, header: Header) -> list:
         count = _count(r, "变形项目", 1_000_000)
         items: list = []
         group_refs: list = []
-        if mtype == 0:
+        if mtype in (0, 9):
+            # Flip 和 Group 的字节布局相同，触发语义不同。只有 Group 用 group_refs。
+            refs = group_refs if mtype == 0 else items
             for _ in range(count):
                 mindex = r.index(header.morph_index_size, True)
                 weight = r.f32()
-                group_refs.append((mindex, weight))
+                refs.append((mindex, weight))
         elif mtype == 1:
             for _ in range(count):
                 vidx = r.index(header.vertex_index_size, False)
@@ -599,15 +619,12 @@ def _parse_morphs(r: Reader, header: Header) -> list:
                 toon_tint = r.vec4()
                 items.append((mindex, op, diffuse, specular, specpow, ambient,
                              edge_color, edge_size, tex_tint, sph_tint, toon_tint))
-        elif mtype == 9:
-            for _ in range(count):
-                rbindex = r.index(header.rigid_index_size, True)
-                local_flag = r.u8()
-                items.append((rbindex, local_flag))
         elif mtype == 10:
             for _ in range(count):
                 rbindex = r.index(header.rigid_index_size, True)
                 local_flag = r.u8()
+                if local_flag not in (0, 1):
+                    raise PMXError(f"变形「{name_jp}」的冲量局部坐标标志非法：{local_flag}")
                 velocity = r.vec3()
                 torque = r.vec3()
                 items.append((rbindex, local_flag, velocity, torque))
@@ -620,6 +637,29 @@ def _parse_morphs(r: Reader, header: Header) -> list:
             raise PMXError(f"变形「{name_jp}」（类型 {mtype}）的偏移量含非法值（NaN/Inf）")
         out.append(Morph(name_jp, name_en, panel, mtype, items, group_refs))
     return out
+
+
+def _validate_morph_targets(morphs, vertex_count, bone_count, material_count, rigid_count):
+    """在剔除孤立顶点之前验索引，防止坏偏移在导出时被当作孤立点悄悄删掉。"""
+    # PMX 顶点引用不能为负；其余有符号索引允许 -1 表示未关联，
+    # 材质变形的 -1 特指所有材质。Flip 可以前向引用，也允许指向自身。
+    for morph in morphs:
+        kind = morph.morph_type
+        if kind == 1 or 3 <= kind <= 7:
+            target, first, count = "顶点", 0, vertex_count
+        elif kind == 2:
+            target, first, count = "骨骼", -1, bone_count
+        elif kind == 8:
+            target, first, count = "材质", -1, material_count
+        elif kind == 10:
+            target, first, count = "刚体", -1, rigid_count
+        else:
+            target, first, count = "变形", -1, len(morphs)
+        for offset in (morph.group_refs if kind == 0 else morph.items):
+            index = offset[0]
+            if not first <= index < count:
+                raise PMXError(f"变形「{morph.name}」的{target}索引 {index} 越界"
+                               f"（{target}共 {count} 个）")
 
 
 def _parse_display_frames(r: Reader, header: Header) -> None:
@@ -643,7 +683,8 @@ def _parse_rigid_bodies(r: Reader, header: Header, bone_count: int) -> list:
       name_jp, name_en, bone_index(bone_index_size), group(u8),
       nocollision_group(uint16), shape(u8), size(vec3), position(vec3),
       rotation(vec3), mass(f32), move_damping(f32), rotation_damping(f32),
-      repulsion(f32), friction(f32), physics_mode(u8), [PMX2.1 reserved(u8)]
+      repulsion(f32), friction(f32), physics_mode(u8)
+    PMX 2.1 沿用该布局，结尾没有额外保留字节。
     """
     out: list = []
     for _ in range(_count(r, "刚体", 100_000)):
@@ -662,8 +703,6 @@ def _parse_rigid_bodies(r: Reader, header: Header, bone_count: int) -> list:
         repulsion = r.f32()
         friction = r.f32()
         physics_mode = r.u8()
-        if header.version >= 2.1:
-            r.u8()  # reserved
         if bone_index < -1 or bone_index >= bone_count:
             raise PMXError(f"刚体「{name_jp}」引用了不存在的骨骼索引 {bone_index}")
         if not _all_finite((size, position, rotation, mass, move_damping,
@@ -692,11 +731,9 @@ def _parse_joints(r: Reader, header: Header, rigid_count: int) -> list:
         rot_max = r.vec3()
         pos_spring = r.vec3()
         rot_spring = r.vec3()
-        # 刚体下标越界不报错的话，Max 那边建弹簧时拿到的是一个不存在的节点：整条物理
-        # 链静默少一环，而 `#` 统计行仍报「关节 N 个已导出」。刚体的骨引用早就查过界，
-        # 同一类事实不该两头口径不同。
+        # 关节两端都允许 -1，表示该端未关联刚体。更小的负数仍属坏索引。
         for label, rindex in (("A", rigid_a), ("B", rigid_b)):
-            if not (0 <= rindex < rigid_count):
+            if not (-1 <= rindex < rigid_count):
                 raise PMXError(f"关节「{name_jp}」的刚体{label} 索引 {rindex} 越界"
                                f"（刚体共 {rigid_count} 个）")
         if not _all_finite((position, rotation, pos_min, pos_max,

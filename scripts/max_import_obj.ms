@@ -43,7 +43,6 @@ global MMD2MAX_MAP
 global MMD2MAX_LIMBS
 global MMD2MAX_WIDTHS
 global MMD2MAX_SDEF
-global MMD2MAX_LEG_NATIVE = false
 global MMD2MAX_CENTER_TARGET = #()
 global MMD2MAX_MORPHS
 global MMD2MAX_PHYSICS
@@ -51,7 +50,7 @@ global MMD2MAX_OUTPUT
 global MMD2MAX_MARKER
 global MMD2MAX_LOG
 global MMD2MAX_VERDICTS
-global MMD2MAX_REFRESHCALL
+global MMD2MAX_REFRESHCALL = undefined
 global MMD2MAX_REPORT
 global MMD2MAX_SHOTDIR
 global MMD2MAX_VERTS
@@ -137,6 +136,9 @@ global MMD2MAX_CFGSUMMARY
    一句不问就 resetMaxFile，把没存的活儿清空」这条真事故路径。 */
 fn mmd2maxIsInteractive = MMD2MAX_INTERACTIVE
 
+/* 每次 fileIn 都重新置零。只有 obj_run 刚启动的空白进程可以主动退出。 */
+global MMD2MAX_AUTO_EXIT_ARMED = false
+
 /* 最外层错误处理器专用的交互判定，返回值一定是 bool。为什么不能直接用上面那个：
    mmd2maxLoadCfg() 自己抛错时 MMD2MAX_INTERACTIVE 还是 undefined，而
    `if undefined do ...` 会在错误处理器里**再**抛一次 —— 真正的失败原因被
@@ -155,6 +157,7 @@ fn mmd2maxIsInteractiveNow =
    不会攒「异常终止」计数。 */
 fn mmd2maxKeepOpen =
 (
+    if not MMD2MAX_AUTO_EXIT_ARMED do return true
     if MMD2MAX_KEEPOPEN == undefined do return true
     MMD2MAX_KEEPOPEN
 )
@@ -1233,16 +1236,25 @@ fn mmd2maxScreenshot =
 
 fn mmd2maxPrepareScene =
 (
-    local doReset = true
-    /* 只在「这一轮有人盯着屏幕」时问：自动跑（obj_run 默认）点不掉 queryBox，
-       弹窗会把整轮挂在无人值守的 Max 上 —— 所以 MMD2MAX_INTERACTIVE 必须是 false。
-       反过来 --manual / --gen-only 是人在场，场景里可能正存着用户自己的活儿，
-       resetMaxFile 不问一句就是把它清空。 */
-    if (mmd2maxIsInteractive()) and objects.count > 0 do
+    /* 有文件名、未存更改、已有物体或无法判断时，自动任务一律不得重置。
+       交互式脚本先问用户。即便用户同意重置，手动运行的脚本也不会关闭 Max。 */
+    local fresh = try (objects.count == 0 and maxFileName == "" and not (getSaveRequired())) catch (false)
+    local autoSession = false
+    try
     (
-        doReset = queryBox "脚本需要重置场景才能导入模型，是否继续？" title:"mmd2max"
+        local envClass = dotNetClass "System.Environment"
+        local launchCfg = envClass.GetEnvironmentVariable "MMD2MAX_AUTO_CFG"
+        autoSession = launchCfg != undefined and launchCfg != "" and launchCfg == MMD2MAX_CFG
+        if autoSession do envClass.SetEnvironmentVariable "MMD2MAX_AUTO_CFG" ""
     )
-    if not doReset do throw "已取消。"
+    catch ( autoSession = false )
+    if not fresh do
+    (
+        if not (mmd2maxIsInteractive()) do
+            throw "MMD2MAX_SCENE_IN_USE 当前场景已有内容或未保存的更改，已停止自动装配。请使用 --gen-only 在新场景运行。"
+        if not (queryBox "导入需要重置当前场景，未保存的更改会丢失。确定继续？" title:"mmd2max") do throw "已取消。"
+    )
+    MMD2MAX_AUTO_EXIT_ARMED = fresh and autoSession and not (mmd2maxIsInteractive())
     resetMaxFile #noPrompt
     mmd2maxLog "场景已重置。"
 )
@@ -1250,6 +1262,12 @@ fn mmd2maxPrepareScene =
 /* MaxScript 没有内建 split，这里按单个分隔符切分 */
 fn mmd2maxSplit text sep =
 (
+    /* 数值权重表没有空列。普通行走原生分词，首尾空值和连续分隔符仍由下方逐字符保留。 */
+    if text.count > 0 and (sep == "\t" or sep == ":") do
+    (
+        if text[1] != sep and text[text.count] != sep and (findString text (sep + sep)) == undefined do
+            return (filterString text sep)
+    )
     local parts = #()
     local current = ""
     for i = 1 to text.count do
@@ -1331,20 +1349,6 @@ fn mmd2maxColPos tbl colName =
         throw msg
     )
     tbl[2][found]
-)
-
-fn mmd2maxCol tbl rowIndex colName =
-(
-    /* 第 rowIndex 行的 colName 列（字符串）。
-       行号越界 = 表和行号对不上，抛错；
-       行比该列短 = 变长尾列（limbs 只有 mode=foot 的行才有第 10~18 列），返回 ""，
-       调用方必须先看过行宽再取 —— 这条不会静默，因为短行本来就只有尾列会缺。 */
-    local rows = tbl[3]
-    if rowIndex < 1 or rowIndex > rows.count do
-        throw ("数据行号越界：" + (rowIndex as string))
-    local pos = mmd2maxColPos tbl colName
-    local fields = rows[rowIndex]
-    if pos > fields.count then "" else fields[pos]
 )
 
 /* ================= 配置单源（M1b）=================
@@ -1591,20 +1595,43 @@ fn mmd2maxLoadCfg =
     true
 )
 
+/* OBJ 的 map_Kd 只连接底色。透明处的 RGB 常常是黑色，直接显示会遮住脸或衣饰。
+   从原位图复制独立的蒙版节点，让原底色、UV 和材质自身的不透明度保持不变。
+   已有裁剪贴图的材质沿用原连接。物理材质的 transparency 是透射，不能替代 cutout。 */
+fn mmd2maxBindBitmapAlpha sm tex =
+(
+    if classOf tex != Bitmaptexture do return false
+    if not (isProperty sm #cutout_map or isProperty sm #opacityMap) do return false
+    local useCutout = isProperty sm #cutout_map
+    local mapSlot = if useCutout then #cutout_map else #opacityMap
+    if getProperty sm mapSlot != undefined do return false
+    local sourceBitmap = tex.bitmap
+    if sourceBitmap == undefined or not sourceBitmap.hasAlpha do return false
+    local alphaTex = copy tex
+    alphaTex.name = sm.name + "_Alpha"
+    alphaTex.alphaSource = 0
+    alphaTex.monoOutput = 1
+    alphaTex.rgbOutput = 0
+    setProperty sm mapSlot alphaTex
+    if useCutout then
+        sm.cutout_map_on = true
+    else
+    (
+        sm.opacityMapEnable = true
+        sm.opacityMapAmount = 100.0
+    )
+    local readback = getProperty sm mapSlot
+    if readback == undefined or readback.alphaSource != 0 or readback.monoOutput != 1 do
+        throw ("透明贴图回读不一致 " + sm.name)
+    showTextureMap sm true
+    true
+)
+
 fn mmd2maxImportObj =
 (
     mmd2maxLog ("导入 OBJ：" + (MMD2MAX_OBJ as string))
-    /* 锁定 OBJ 导入选项（审查项 P1#17）：禁用 Weld，保证顶点数与 Python 侧一致、
-       顶点顺序稳定，否则权重按顶点序号写入会错位。FlipZAxis 等坐标轴选项保持
-       Max 当前设置，但必须实地验证一次（见脚本末尾的哨兵说明）。 */
-    try
-    (
-        OBJIMP.setWeld false
-        OBJIMP.setWeldThreshold 0.0
-        mmd2maxLog "已设置 OBJ 导入器：Weld=false（保留顶点数/顺序）。"
-    )
-    catch ( mmd2maxLog "无法修改 OBJ 导入器选项，沿用 Max 当前设置（请确认未启用 Weld）。" )
-
+    /* Max 2022 的 OBJ 导入器沿用本机选项。顶点数由实际网格回读，
+       不能根据 setter 调用或数量相等推断顶点顺序得到保留。 */
     disableSceneRedraw()
     local started = timeStamp()
     local importOK = false
@@ -1624,12 +1651,13 @@ fn mmd2maxImportObj =
     if not importOK do throw ("OBJ 导入失败（importFile 返回 false）：" + (MMD2MAX_OBJ as string))
     if objects.count == 0 do throw "OBJ 导入后场景为空。"
 
-    /* 材质自检：确认 mtllib / map_Kd 真的被导入器接住了。
-       早期贴图丢失的根因是 MTL 文件名与贴图路径含日文，导入器按 ANSI(GBK) 读成乱码
-       → 材质在、贴图不在，模型就是一片灰。现在导出端统一改成 ASCII 名 + 相对路径，
-       这里把结果打出来，一眼能判断是「没导入材质」还是「贴图路径解析失败」。
-       注意：变量名不能用 MAXScript 保留字 —— `mapped` / `fn` 都是保留字，
-       写成 `local mapped = 0` 会直接编译失败（用户截图 line 292）。 */
+    /* OBJ 可能导入 Physical_Material（base_color_map）或 Standard（diffuseMap）。
+       检查各材质的底色贴图并连接位图透明通道。按 materialList 遍历实际槽位，避免稀疏的材质 ID
+       让 numsubs 虚增。程序贴图没有文件名，不计入丢失的位图。 */
+    local fileN = 0
+    local alphaN = 0
+    local missingN = 0
+    local failedN = 0
     try
     (
         local meshObj = undefined
@@ -1640,45 +1668,63 @@ fn mmd2maxImportObj =
         else
         (
             local theMat = meshObj.material
+            local slots = if (classOf theMat) == Multimaterial then theMat.materialList else #(theMat)
             local mapN = 0
-            local subN = 1
-            if (classOf theMat) == Multimaterial then
+            local objDir = getFilenamePath MMD2MAX_OBJ
+            for k = 1 to slots.count do
             (
-                subN = theMat.numsubs
-                for k = 1 to theMat.numsubs do
+                try
                 (
-                    local sm = theMat[k]
-                    if sm != undefined and sm.diffusemap != undefined do mapN += 1
+                    local sm = slots[k]
+                    if sm == undefined do continue
+                    local tex = undefined
+                    for prop in #(#base_color_map, #diffuseMap, #baseColorMap, #texmap_diffuse, #base_color_shader) while tex == undefined do
+                        if isProperty sm prop do tex = getProperty sm prop
+                    if tex == undefined do continue
+                    mapN += 1
+                    if not (isProperty tex #filename) do continue
+                    fileN += 1
+                    local mapFile = tex.filename
+                    local fileOK = false
+                    if mapFile != undefined and mapFile != "" then
+                    (
+                        if not (pathConfig.isAbsolutePath mapFile) do mapFile = objDir + mapFile
+                        fileOK = doesFileExist mapFile
+                    )
+                    else mapFile = "（空路径）"
+                    if fileN == 1 do mmd2maxLog ("贴图示例：" + mapFile + " 存在=" + (fileOK as string))
+                    if fileOK then
+                    (
+                        if mmd2maxBindBitmapAlpha sm tex do alphaN += 1
+                    )
+                    else
+                    (
+                        missingN += 1
+                        mmd2maxLog ("底色贴图文件缺失：" + sm.name + " -> " + mapFile)
+                    )
+                )
+                catch
+                (
+                    failedN += 1
+                    mmd2maxLog ("材质槽 " + (k as string) + " 检查失败：" + (getCurrentException() as string))
                 )
             )
-            else if theMat.diffusemap != undefined do mapN = 1
             local msg = "导入后材质：" + theMat.name
-            msg = msg + "，子材质 " + (subN as string) + " 个，带贴图 " + (mapN as string) + " 个"
+            msg = msg + "，子材质 " + (slots.count as string) + " 个，带底色贴图 " + (mapN as string) + " 个"
+            msg = msg + "，已绑定 Alpha " + (alphaN as string)
+            msg = msg + "，位图槽 " + (fileN as string) + "，文件缺失 " + (missingN as string) + "，检查失败 " + (failedN as string)
             mmd2maxLog msg
-            /* 抽第一个贴图，验证路径真的能打开 */
-            local firstMap = undefined
-            try
-            (
-                if (classOf theMat) == Multimaterial then
-                (
-                    for k = 1 to theMat.numsubs while firstMap == undefined do
-                        if theMat[k] != undefined and theMat[k].diffusemap != undefined do
-                            firstMap = theMat[k].diffusemap
-                )
-                else firstMap = theMat.diffusemap
-            )
-            catch ( mmd2maxLog ("贴图探查失败：" + (getCurrentException() as string)) )
-            if firstMap != undefined do
-            (
-                local mapFile = "?"
-                try ( mapFile = firstMap.filename ) catch ( mapFile = "?" )
-                local fileOK = false
-                try ( fileOK = doesFileExist mapFile ) catch ( fileOK = false )
-                mmd2maxLog ("贴图示例：" + mapFile + " 存在=" + (fileOK as string))
-            )
         )
     )
-    catch ( mmd2maxLog ("材质自检失败：" + (getCurrentException())) )
+    catch
+    (
+        failedN += 1
+        mmd2maxLog ("材质自检失败：" + (getCurrentException() as string))
+    )
+    mmd2maxReport "material" "bitmap_slots" "-" fileN
+    mmd2maxReport "material" "alpha_bound" "-" alphaN
+    mmd2maxReport "material" "missing_files" "-" missingN
+    mmd2maxReport "material" "failed_slots" "-" failedN
 
     /* v3：这里**不再有任何网格补偿旋转**。
        手性（MMD 左手系 → Max 右手系必然含一次镜像）与 Y-up→Z-up 的换算全部在
@@ -1772,9 +1818,17 @@ fn mmd2maxFingerLinks =
 
 fn mmd2maxFigureMode ctrl flag =
 (
-    /* 探针实测：Max 2022 用 controller.figureMode；该版本 biped.setMode/getMode 不存在。 */
-    if (try ( ctrl.figureMode = flag; true ) catch ( false )) do return true
-    false
+    /* 写入不抛错仍可能被控制器忽略。只有读回了目标模式才记为成功。 */
+    try
+    (
+        ctrl.figureMode = flag
+        ctrl.figureMode == flag
+    )
+    catch
+    (
+        mmd2maxLog ("Figure 模式切换或回读失败：" + (getCurrentException() as string))
+        false
+    )
 )
 
 /* ================= Biped 肢段长度拟合（闭环 + 轴自探测）=================
@@ -2317,67 +2371,9 @@ fn mmd2maxRotateBoneAround node ang ax =
     err
 )
 
-fn mmd2maxBipedRefresh =
-(
-    /* 逼一次控制器重算。返回真跑通的那一句的名字，一种都不通返回 ""；结果缓存在
-       全局里，所以每轮只打一行读数。
-
-       这条是第 62 轮的日志自己报出来的：旧写法 `update 0` 抛
-       `-- No "update" function for 0` —— Max 2022 没有全局 `update`，MAXScript 把
-       `update 0` 读成「给整数 0 发 update 消息」。也就是说从 #4 起每一句
-       「刷新后仍在 >= 15 度」量的其实都是「写完立刻读」。这和 v3 那句从来没生效过的
-       `skinOps.forceUpdate` 是同一种死法，而规则 V 立项时举的就是后者的例子 ——
-       清完空 catch 的第一个实证是它自己抓出来的。
-
-       候选按「会不会真按时间重算控制器」排，不是按「名字看着像」排，并且赢家要带口径：
-       ① `evalTime` 是唯一一类「把场景推到指定时刻重算」的名字。第 65 轮实测它在
-          Max 2022 里也不存在：`-- Type error: Call needs function or class, got: undefined`。
-       ② `redrawViews()` 只重画视口，跑通了也不构成「控制器重算过」，所以读数里必须带上
-          这句 —— 否则下一轮看到一行 `redrawViews()` 又会被人当成「刷新做完了」。
-       已实测死掉的名字不再重复探，只留字面记录：`update`（`No "update" function for 0`，
-       第 62 轮）、`updateSceneTime`（`Call needs function or class, got: undefined`，第 64 轮）。
-       真正逼 Biped 重算的那一步不在这个函数里，是调用方对同一根骨重发的
-       `biped.setTransform node #pos p false` —— 那是 Biped 自己的 API，会重算它自己的节点。 */
-    if MMD2MAX_REFRESHCALL == undefined do
-    (
-        local used = ""
-        local usedKind = ""
-        local why = ""
-        if used == "" do
-        (
-            try ( evalTime 0; used = "evalTime 0"; usedKind = "按时间重算控制器" )
-            catch ( why = why + " evalTime→" + (getCurrentException() as string) + "；" )
-        )
-        if used == "" do
-        (
-            try ( redrawViews(); used = "redrawViews()" )
-            catch ( why = why + " redrawViews→" + (getCurrentException() as string) + "；" )
-            if used == "redrawViews()" do usedKind = "只重画视口，不重算控制器"
-        )
-        MMD2MAX_REFRESHCALL = used
-        /* 试掉的那几句必须一起报：第 63 轮就是这句「redrawViews」赢了，但没人知道
-           updateSceneTime 是怎么死的 —— 「哪种写法真的会重算控制器」这件事，
-           全靠这几个报错文字才能判，光一个赢家名字不够。
-           赢家后面那个括号是口径：`redrawViews()` 跑通 ≠ 控制器重算过。 */
-        mmd2maxLog ("Biped 刷新调用：" + (if used == "" then "没有一种跑得通" else used + "（" + usedKind + "）") \
-            + (if why != "" then "（试掉：" + why + "）" else ""))
-    )
-    MMD2MAX_REFRESHCALL
-)
-
 fn mmd2maxRefreshedMoveDeg node axRef =
 (
-    /* 「转完再逼 Biped 刷新一次」之后的局轴转角（度），取不到返回 -1.0。
-       为什么必须有这一步：10:17 直接写 .transform / rotate 命令都读到 30 度，但那可能
-       只是 MAXScript 自己的缓存 —— Biped 的控制器完全可以在下一次重算时把 TM 按
-       结构算回去，那 30 度就是假的。做法：对同一根骨再发一次一直好用的 #pos（原值写回，
-       位置不动），再走一次刷新（见 mmd2maxBipedRefresh），然后重量局轴。
-
-       口径要说准（第 62~65 轮实测出来的）：真正逼 Biped 重算的是那句 `#pos` 原值重发
-       —— 它是 Biped 自己的 API，会重算它自己的节点；`mmd2maxBipedRefresh()` 在 Max 2022
-       上只剩 `redrawViews()` 这一句，它只重画视口。第 62 轮之前这里写的是 `update 0`，
-       那句从来没生效过，所以历史上所有「刷新后仍在」的字面意思其实是「重发 #pos 后仍在」。
-       两者对 Biped 骨来说指向同一件事，但别再把它读成「全场景控制器都重算过了」。 */
+    /* 重发原位置让 Biped 重算，再读局轴。每轮只重绘一次，重绘本身不构成验证。 */
     local p = undefined
     local refreshed = false
     try ( p = node.transform.translationpart )
@@ -2387,10 +2383,12 @@ fn mmd2maxRefreshedMoveDeg node axRef =
         try ( biped.setTransform node #pos p false; refreshed = true )
         catch ( mmd2maxLog ("刷新用 #pos 原值重发失败 " + (try (node.name) catch ("?")) + "：" + (getCurrentException() as string)) )
     )
-    mmd2maxBipedRefresh()
-    /* 原值重发那条路没走通 ⇒ 下面量到的局轴仍是「没被 Biped 重算过的那份」，而本函数
-       存在的理由就是排除这种假 30 度。报 -1.0（调用方按「读不到」处理），不把未经验证
-       的读数当成验证过的 —— 这一句把三个 catch 的失败方向从「冒充成绩」改成「刺眼负数」。 */
+    if MMD2MAX_REFRESHCALL == undefined do
+    (
+        MMD2MAX_REFRESHCALL = true
+        try ( redrawViews() )
+        catch ( mmd2maxLog ("Biped 探针视口重绘失败：" + (getCurrentException() as string)) )
+    )
     if not refreshed do return -1.0
     local ax = mmd2maxBipedAxes node
     if axRef == undefined or ax == undefined do return -1.0
@@ -2513,7 +2511,7 @@ fn mmd2maxBoxWantDir name headPos tailPos shoeTip =
     raw
 )
 
-fn mmd2maxRotateBoneToDir node wantDir way =
+fn mmd2maxRotateBoneToDir node wantDir way minGain =
 (
     /* 把骨盒转到「有一根局部轴正好顺着 PMX 结构方向」，其余两根尽量保住原来的滚转。
        写法按探针给出的路走：#rotateCmd 是**增量**的（绕世界轴转最小弧，两个方向都试），
@@ -2545,7 +2543,7 @@ fn mmd2maxRotateBoneToDir node wantDir way =
     if bestDot > 1.0 do bestDot = 1.0
     if bestDot < -1.0 do bestDot = -1.0
     local before = acos bestDot
-    if before < 1.0 do return #(before, before, "")
+    if before < (2.0 * minGain) do return #(before, before, "")
     local rest = #()
     for k = 1 to 3 do
     (
@@ -2619,7 +2617,7 @@ fn mmd2maxRotateBoneToDir node wantDir way =
         err = mmd2maxSetBoneRot node way mTarget
         local a = mmd2maxStructErr node want
         if a >= 0.0 do after = a
-        if after > before - 0.5 do
+        if after > before - minGain do
         (
             /* 写没换来改善（或压根没写进去）：把原矩阵整块写回，绝不留下更差的姿态。 */
             local back = mmd2maxSetBoneRot node way m0
@@ -2630,101 +2628,44 @@ fn mmd2maxRotateBoneToDir node wantDir way =
     #(before, after, err)
 )
 
-/* ===== Biped 接口反射（探针层第一步：别再猜 token）=====
-   `biped` 这个接口的全部方法名 + 参数表可以用 getMethodCount / getMethod 反射出来。
-   为什么现在要它：#rotation 那条线连着三轮把「Biped 转不动」当成结论，实际是
-   eulerToQuat 的参数没构造出来（§6）；橡皮筋 / Tie Down / 骨长这类开关要是还靠
-   一轮试一个猜出来的名字，光试候选就得好几轮。整份翻出来落到磁盘上，以后
-   「Biped 到底有没有 X」这类问题不用开 Max 就能回答。
-   只把命中关键词的行打进日志，全表写进日志同目录的 biped_api.txt。
-   任何一步失败都只降级成一句「反射没拿到」，绝不拦主流程。 */
-fn mmd2maxDumpBipedApi logTag =
+/* 在临时骨架的 Figure 模式中验证实际使用的三条写入路径。
+   只接受即时局轴和重发 #pos 后都达到门限的写法。 */
+fn mmd2maxProbeFigureRotation probeFoot =
 (
-    /* 13:11 那句 `反射失败：getMethodCount 两次都拿到 0` 不是「Biped 没有接口」，是用错了
-       工具：getMethodCount 面向 struct 实例，而 `biped` 是个 interface 值 —— 枚举接口方法
-       要用 `dumpInterface`，它直接返回一段可读文本。两条路都留着，先 dumpInterface，
-       一行没拿到再退回 getMethodCount；**两边的异常文字都进日志** —— 分不清「属性不存在」
-       和「参数不对」时，反射这一条就还是黑盒，不许再拿一轮去猜名字。 */
-    local rows = #()
-    local n = 0
-    local how = ""
-    local dumpErr = ""
-    local dumpVal = undefined
-    try ( dumpVal = dumpInterface biped ) catch ( dumpErr = getCurrentException() )
-    if (classOf dumpVal) == String do
+    for way in #(#bipedRotation, #tmAssign, #rotateCmd) do
     (
-        how = "dumpInterface"
-        for line in mmd2maxSplit dumpVal "\n" do
+        local axesBefore = mmd2maxBipedAxes probeFoot
+        local err = ""
+        try
         (
-            local s = substituteString line "\r" ""
-            if s != "" do append rows s
-        )
-        n = rows.count
-    )
-    if n == 0 do
-    (
-        local def = undefined
-        local oldErr = ""
-        try ( def = classOf biped ) catch ( oldErr = getCurrentException() )
-        if def != undefined do
-        (
-            try ( n = getMethodCount def ) catch ( oldErr = getCurrentException() )
-        )
-        if n == 0 do
-        (
-            try ( n = getMethodCount biped ) catch () -- 允许失败：n 留在 0 ⇒ 下面 `if n == 0 do return` 把 dumpErr/oldErr 原文报进日志，反射失败是读得出名字的
-            if n > 0 do def = biped
-        )
-        if n == 0 do return (logTag + " 反射失败：dumpInterface=" + dumpErr \
-            + " | getMethodCount=0 " + oldErr)
-        how = "getMethodCount"
-        for i = 1 to n do
-        (
-            local one = ""
-            try ( one = ((getMethod def i) as string) )
-            catch ( append rows ("!getMethod[" + (i as string) + "] 抛错：" + (getCurrentException() as string)) )
-            if one != "" do append rows one
-        )
-    )
-    local kw = #("rubber", "tie", "length", "slide", "mode", "figure", "update", "scale")
-    local hits = #()
-    for s in rows do
-    (
-        for k in kw do
-        (
-            if matchPattern s pattern:("*" + k + "*") do
+            if way == #bipedRotation then
             (
-                if findItem hits s == 0 do append hits s
+                local q30 = eulerToQuat (eulerAngles 0.0 0.0 30.0) order:1
+                biped.setTransform probeFoot #rotation q30 false
             )
+            else if way == #tmAssign then
+                err = mmd2maxSetBoneRot probeFoot way (rotateZMatrix 30.0 * probeFoot.transform)
+            else
+                err = mmd2maxRotateBoneAround probeFoot 30.0 [0.0, 0.0, 1.0]
         )
-    )
-    /* 全表落盘：日志同目录。MMD2MAX_LOG 没设（比如手工在 Max 里跑脚本）就跳过写文件，
-       只把命中行留在日志里 —— 反射本身不依赖路径。 */
-    local apiPath = ""
-    try ( apiPath = (getFilenamePath MMD2MAX_LOG) + "biped_api.txt" ) catch () -- 允许失败：apiPath 留在 "" ⇒ 下面 `if apiPath != ""` 跳过写文件，wrote 报「未写文件」，命中行仍进日志
-    local wrote = "未写文件"
-    if apiPath != "" do
-    (
-        local fh = undefined
-        try ( fh = createFile apiPath encoding:#utf8 ) catch () -- 允许失败：fh 留在 undefined ⇒ 不写文件，wrote 保持「未写文件」并随这一行的结论一起进日志
-        if fh != undefined do
+        catch ( err = (getCurrentException() as string) )
+        local msg = "  旋转接口探针：Figure模式=true " + (way as string)
+        if err != "" then
+            mmd2maxLog (msg + " 写入失败=" + err)
+        else
         (
-            for s in rows do ( format "%\n" s to:fh )
-            close fh
-            wrote = "全表已写 " + apiPath
+            local moved = mmd2maxAxisMoveDeg axesBefore (mmd2maxBipedAxes probeFoot)
+            local retained = mmd2maxRefreshedMoveDeg probeFoot axesBefore
+            msg = msg + " 转动=" + (moved as string) + "度/留=" + (retained as string) + "度"
+            if moved >= 15.0 and retained >= 15.0 do
+            (
+                mmd2maxLog (msg + " 采用=" + (way as string))
+                return way
+            )
+            mmd2maxLog msg
         )
     )
-    local shown = 0
-    for s in hits do
-    (
-        if shown < 40 do
-        (
-            mmd2maxLog (logTag + " " + s)
-            shown += 1
-        )
-    )
-    (logTag + " 来源=" + how + " 行数=" + (n as string) \
-        + " 命中关键词=" + (hits.count as string) + " " + wrote)
+    undefined
 )
 
 /* ===== 方向 / 落位 冲突时的取舍表（机制层的核心）=====
@@ -2744,7 +2685,7 @@ fn mmd2maxRotVecAbout v axis c s =
     /* Rodrigues 旋转：把 v 绕**单位**轴 axis 转，角度已经化成 cos/sin 传进来
        （三根轴各算一遍三角函数是浪费，也方便调用方复用同一个数）。
        为什么不用 angleaxis/quat：MAXScript 里 quat 与 point3 的乘法次序在本项目
-       无法离线证实（Biped 反射接口是死的，`dumpInterface` 一类都不存在），
+       无法离线证实，
        而 cross / dot / cos / sin 是这一路一直在用、日志里已经验证过的原语。 */
     v * c + (cross axis v) * s + axis * ((dot axis v) * (1.0 - c))
 )
@@ -2938,7 +2879,7 @@ fn mmd2maxLegRoll root limbs rotWay =
     rolled
 )
 
-fn mmd2maxLegHingeFix root limbs rotWay =
+fn mmd2maxLegHingeFix root limbs rotWay useChord =
 (
     /* 膝铰链轴修正（2026-11-10）。症状：膝绕「前后」轴折（小腿向左右甩），应是绕「左右」
        轴折。根因：大腿被绕自身长轴卷了约 90°——膝铰链轴（大腿局部 Z）歪成了前轴，而非
@@ -2949,8 +2890,8 @@ fn mmd2maxLegHingeFix root limbs rotWay =
          1) 绕腿长轴（thigh->calf 世界方向）把大腿转 ang 使局部 Z 落到 bodyRight 这条线上；
          2) 立刻反向转小腿 -ang：小腿是世界大腿的子，转 -ang 把小腿连同其下的脚掌一起
             旋回原朝向（脚掌世界朝向 = 大腿角度 + 小腿角度，+ang 与 -ang 抵消）；
-         3) 把膝/踝/脚掌/趾落位钉回 PMX 目标（绕长轴转理论不挪点，脚尖可能微偏，钉一下保险）。
-       自门控：大腿 Z 已经平行于 bodyRight（|ang| < MMD2MAX_HINGETOL）就不动，正确模型零副作用。
+         3) 钉回膝与踝，并让收尾和脚趾复摆重置脚尖。
+       自门控：大腿 Z 已经指向 -bodyRight（|ang| < MMD2MAX_HINGETOL）就不动，正确模型零副作用。
        写不改善就整段回滚，绝不留下更差的姿态。返回真的修过且改善的腿数。
        rotWay 没用到（这里只走已验证的 `rotate` 命令增量写法），保留形参只为和别的 pass 同签名。 */
     local fixed = 0
@@ -2969,22 +2910,18 @@ fn mmd2maxLegHingeFix root limbs rotWay =
             local hipTgt = undefined
             local ankleTgt = undefined
             local footName = undefined
-            local toeName = undefined
             for row in limbs do
             (
                 if row.count >= 4 do
                 (
                     if row[2] == tName do hipTgt = row[4]
                     if row[1] == cName do ( ankleTgt = row[4]; footName = row[2] )
-                    if footName != undefined and row[1] == footName do toeName = row[2]
                 )
             )
             local tnode = getNodeByName (root.name + (substring tName 7 -1)) exact:true
             local cnode = getNodeByName (root.name + (substring cName 7 -1)) exact:true
             local fnode = undefined
             if footName != undefined do fnode = getNodeByName (root.name + (substring footName 7 -1)) exact:true
-            local tonode = undefined
-            if toeName != undefined do tonode = getNodeByName (root.name + (substring toeName 7 -1)) exact:true
             if tnode != undefined and cnode != undefined do
             (
                 local tPos = tnode.transform.translationpart
@@ -2992,14 +2929,25 @@ fn mmd2maxLegHingeFix root limbs rotWay =
                 local seg = distance tPos cPos
                 local axis = undefined
                 if seg >= 1.0 do axis = normalize (cPos - tPos)
+                local footStart = undefined
+                if useChord and fnode != undefined do
+                (
+                    /* 收尾时髋踝已定。绕两端连线转整条腿，膝在等长圆上移动，
+                       Biped 会保持足部朝向，勿在踝部额外反扭。 */
+                    local chord = fnode.transform.translationpart - tPos
+                    if (length chord) >= 1.0 do
+                    (
+                        axis = normalize chord
+                        footStart = fnode.transform.translationpart
+                    )
+                )
                 local ta = mmd2maxBipedAxes tnode
                 if axis != undefined and ta != undefined and (length axis) > 0.0001 do
                 (
                     local hingeNow = ta[3]
-                    /* 目标：大腿 Z 落到 bodyRight 这条线上。取与大腿 Z 同侧的那条（±bodyRight），
-                       让旋转角尽量小；铰链轴作为直线，± 不影响「膝前后折」这一结论。 */
-                    local tgt = bodyRight
-                    if (dot hingeNow bodyRight) < 0.0 do tgt = -bodyRight
+                    /* 同侧髋至踝向下，角色正面为 -Y。Biped 左右大腿的局部 Z
+                       都应指向 -bodyRight；取最近的正负轴会把膝盖摆到髋踝连线后方。 */
+                    local tgt = -bodyRight
                     /* 把 hingeNow 与 tgt 都投到垂直于腿长轴的平面里再算有符号角。 */
                     local hP = hingeNow - axis * (dot hingeNow axis)
                     local tP = tgt - axis * (dot tgt axis)
@@ -3022,21 +2970,46 @@ fn mmd2maxLegHingeFix root limbs rotWay =
                         else
                         (
                             local errT = mmd2maxRotateBoneAround tnode ang axis
-                            local errC = mmd2maxRotateBoneAround cnode (-ang) axis
+                            local errC = ""
+                            if errT == "" and footStart == undefined do errC = mmd2maxRotateBoneAround cnode (-ang) axis
                             local ta2 = mmd2maxBipedAxes tnode
-                            local after = -2.0
-                            if ta2 != undefined do after = dot ta2[3] bodyRight
-                            local improved = (abs after) > (abs (dot hingeNow bodyRight)) + 0.05
+                            /* 两次都投影到同一个大腿截面，直接比较剩余角。
+                               点积增加 0.05 的旧门槛不可能接受 8°~18° 的有效修正。
+                               两次写角和回读都成功，才允许保留结果。 */
+                            local after = undefined
+                            local improved = false
+                            if ta2 != undefined and errT == "" and errC == "" do
+                            (
+                                after = dot ta2[3] bodyRight
+                                local hAfter = ta2[3] - axis * (dot ta2[3] axis)
+                                if (length hAfter) > 0.01 do
+                                (
+                                    hAfter = normalize hAfter
+                                    local residual = atan2 (length (cross hAfter tP)) (dot hAfter tP)
+                                    improved = (residual < 90.0 and residual < (abs ang) - 0.001)
+                                    if footStart != undefined do
+                                    (
+                                        local drift = distance footStart fnode.transform.translationpart
+                                        if drift > 0.01 do improved = false
+                                        msg += " 髋踝轴修正 踝位移=" + (drift as string) + "cm"
+                                    )
+                                )
+                            )
                             msg = msg + " 转=" + (ang as string) + "度 Z·bodyRight " \
                                 + ((dot hingeNow bodyRight) as string) + "->" + (after as string)
                             if errT != "" do msg = msg + " 大腿写角失败=" + errT
-                            if errC != "" do msg = msg + " 小腿写角失败=" + errC
+                            if errC != "" do msg = msg + " 脚链反转失败=" + errC
                             if not improved do
                             (
                                 /* 没改善：原样回滚（大腿 +ang、小腿 -ang 再反向转回）。 */
-                                local rbT = mmd2maxRotateBoneAround tnode (-ang) axis
-                                local rbC = mmd2maxRotateBoneAround cnode ang axis
-                                if rbT != "" do msg = msg + "(回滚也失败)"
+                                local rbT = ""
+                                local rbC = ""
+                                if errT == "" do
+                                (
+                                    if errC == "" and footStart == undefined do rbC = mmd2maxRotateBoneAround cnode ang axis
+                                    rbT = mmd2maxRotateBoneAround tnode (-ang) axis
+                                )
+                                if rbT != "" or rbC != "" do throw ("膝铰链回滚失败 " + tName + " " + rbT + " " + rbC)
                                 msg = msg + " 没改善->回滚"
                             )
                             if improved do
@@ -3047,15 +3020,11 @@ fn mmd2maxLegHingeFix root limbs rotWay =
                                 local pinErr = ""
                                 try
                                 (
-                                    if cnode != undefined and kneeTgt != undefined do
+                                    if footStart == undefined and cnode != undefined and kneeTgt != undefined do
                                         biped.setTransform cnode #pos kneeTgt false
-                                    if fnode != undefined and ankleTgt != undefined do
+                                    if footStart == undefined and fnode != undefined and ankleTgt != undefined do
                                         biped.setTransform fnode #pos ankleTgt false
-                                    if tonode != undefined and toeName != undefined do
-                                    (
-                                        -- 趾骨目标用小腿行读不到，退路：钉回自己当前位（保朝向）
-                                        biped.setTransform tonode #pos tonode.transform.translationpart false
-                                    )
+                                    /* Toe0 由收尾摆位和 mmd2maxToeSnapBack 据实复摆。 */
                                 )
                                 catch ( pinErr = (getCurrentException() as string) )
                                 if pinErr != "" do msg = msg + " 落位钉回失败=" + pinErr
@@ -3064,37 +3033,8 @@ fn mmd2maxLegHingeFix root limbs rotWay =
                     )
                     else msg = msg + " 铰链轴退化 跳过"
                     mmd2maxLog msg
-                    /* 报告最终态：绕腿长轴转完（或回滚后）大腿局部 Z 与 bodyRight 的点积。
-                       应为 ≈±1（膝回到前后折）。原来报告的是旋转前的 hingeNow，会一直显示旧值，
-                       既看不出修没修、也会被合规判据当成异常读数。这里重新量真实最终姿态。 */
-                    local taF = mmd2maxBipedAxes tnode
-                    local finalDot = -2.0
-                    if taF != undefined do finalDot = dot taF[3] bodyRight
-                    /* 脚掌朝前复检（回归护栏）：绕腿长轴 +ang 转大腿、−ang 转小腿，二者关于
-                       同一世界轴精确抵消，脚掌世界朝向净变化=0，应仍朝前（不被膝铰链修正带偏）。
-                       这里实测确认。本管线角色恒朝世界 -Y，故以 [0,-1,0] 为世界前向，
-                       取脚掌局部轴里最贴前向的那根，朝前度≈1 即脚仍朝前。 */
-                    if fnode != undefined do
-                    (
-                        local fa = mmd2maxBipedAxes fnode
-                        if fa != undefined do
-                        (
-                            local fwd = [0.0, -1.0, 0.0]
-                            local fmax = -9.0
-                            local faxis = 0
-                            for i=1 to 3 do
-                            (
-                                local d = dot fa[i] fwd
-                                if d < 0.0 do d = -d
-                                if d > fmax do ( fmax = d; faxis = i )
-                            )
-                            local fName = if footName != undefined then footName else tName
-                            mmd2maxLog ("  脚掌朝前复检 " + fName + " 朝前轴=局轴" + (faxis as string) \
-                                + " 朝前度=" + (fmax as string) + " (≈1 即脚仍朝前，未因膝铰链修正被带偏)")
-                            mmd2maxReport "leg_hinge" "foot_forward" fName fmax
-                        )
-                    )
-                    mmd2maxReport "leg_hinge" "z_dot_bodyRight" tName (abs finalDot)
+                    /* 收尾还会重摆腿链。这里只确认轴可读，退出 Figure 后才记录最终读数。 */
+                    if (mmd2maxBipedAxes tnode) == undefined do throw ("膝铰链回读失败 " + tName)
                 )
             )
         )
@@ -3205,35 +3145,8 @@ fn mmd2maxChainPriority name =
        #dir  = 方向优先 → 「重摆」这一遍整根跳过它；
        #pos  = 落位优先 → 「转角」这一遍整根跳过它；
        #both = 两个都要（躯干/腿/颈：摆位与转角互不吃）。
-       依据全部来自 12:04 那轮的实测：
-         重摆对躯干/颈/锁骨是净赚 —— Neck 4.90→7.6e-06、Head 4.15→0.0、
-           L/R Clavicle 4.26→4e-07，而 `结构向 复核：夹角>5度=` 没有从 2 弹回 35，
-           说明落位吃不掉躯干的转角 ⇒ #both。
-         重摆对指链是净亏 —— L Finger32 落位 7.83→6.47（只换回 1.4cm）而方向
-           3.5→5.63 变差、L Finger42 同理 ⇒ #dir。
-         脚链的方向本身就是用户判据（「两边的脚也没有落在地面上，Y没有90度」），
-           而它的落位本来就是 1e-5 ⇒ #dir。
-         锁骨是 Biped 唯一带额外约束的骨，两轮实测转角写不进去
-           （`转角 Bip001 L Clavicle 夹角=6.60331->6.60331` 后按设计回滚），
-           继续追方向就是拿肩点跟 Biped 抢 ⇒ #pos（= 用户选的 b 方案）。
-       14:42 那轮又添两条，判据是同一条：**「转的那根是错的、没转的那根是对的」**。
-         Hand —— `转角1:Bip001 L Hand 夹角=43.1174->0.0` 之后用户判「L Hand 错位，
-           反而 R Hand 正常」。因在源文件：`左手首` 的 tail 只有 3.26cm、方向
-           (1.29,-2.04,-2.20)（倾 -137 度），而「腕→五指根重心」是 5.44cm、两者差 43 度；
-           `右手首` 的 tail 只有 0.38cm ⇒ 被 `短骨`(<1cm) 门挡掉、**根本没转** ⇒ 正常。
-           Hand 是五子骨，#28 的长度轴账（准入条件是「独子」）进不来，仍走最顺轴。
-         Head —— 用户判「脖子刚刚好，但 Head 明显歪、后仰很多、还向左偏」。
-           `Neck 轴1按长度轴 目标倾=-8.5847 夹角=0.0` 是对的；`頭` 的 tail-head =
-           (-3.84,-5.73,+5.33) ⇒ `目标倾=-47.108` 还带 -3.84 的横向分量（=左偏），
-           `转角1:Bip001 Head 夹角=48.889->0.0` 把这个显示 stub 当成了骨的方向。
-           Head 是叶子骨（无子可量）⇒ 同样没有长度轴账。
-         共同点：这两根的 PMX 尾向量是**画给 MMD 看的 stub，不是骨的方向**。
-           为什么不补一条「按子骨重心/父骨续接」的通用判据：全模型 PMX 尾方向与
-           子骨重心方向差 >30 度的只有 3 根 —— 下半身→Spine 169.7 度、R Hand 131.1 度、
-           L Hand 43.0 度，而 **Spine 现在 `夹角=0.0` 且用户认可**，通用规则会顺手打坏它。
-           所以仍用这张表的既有语义：#pos = 不转 = 认 Biped 自己的方向
-           （Hand 跟着前臂、Head 跟着颈），落位照旧按 PMX 摆。
-       以后新出现的冲突一律改这张表，不要再加特例分支。 */
+       Hand 和 Head 的参考尾点描述解剖轴。沿 Biped 原有父级摆位，避免强制转动整手或头骨。
+       Clavicle 的 #rotation 会受约束，常规转角跳过，由肩点单独试转并验证。 */
     if matchPattern name pattern:"* Finger*" do return #dir
     if matchPattern name pattern:"* Foot" do return #dir
     if matchPattern name pattern:"* Toe0" do return #dir
@@ -3246,16 +3159,14 @@ fn mmd2maxChainPriority name =
        前后、局部 Z 指向左右，用 biped.setTransform 绕前后轴转 30 度会让 Foot 横向
        甩 35~37cm，而绕左右轴几乎不动 —— 弯曲平面落在左右侧。让 Calf 跳过转角、
        认 Biped 自己的结构姿态，落位仍按 PMX 摆。 */
-    if matchPattern name pattern:"* Calf" and MMD2MAX_LEG_NATIVE do return #pos
+    if matchPattern name pattern:"* Calf" do return #pos
     #both
 )
 
 fn mmd2maxRayFromParent name =
 (
-    /* 落位目标不抄 PMX 绝对位置、而按「父骨骨盒射线」派生的骨。目前只有 UpperArm：
-       它的父骨 Clavicle 是 #pos（转角写不进去），硬把肩点往 PMX 的位置摆，Biped 每轮
-       都把它拽回锁骨的骨盒射线上 —— 这个来回拉扯正是下游 `Forearm 1.48 / Hand 1.01`
-       跟着偏的原因。认了射线，肩点不再抢，肘/腕才摆得准。 */
+    /* 肩点始终沿锁骨可达射线放置。先用世界轴小弧校准，只有肩部偏差减小、
+       锁骨根不移动且上臂仍落在射线上，才保留校准结果。 */
     matchPattern name pattern:"* UpperArm"
 )
 
@@ -3264,7 +3175,6 @@ fn mmd2maxShoulderRayTarget clavNode pmxTarget =
     /* 肩点的可达集合 = 以锁骨 pivot 为心、|锁骨 pivot→PMX 肩点| 为半径的球，
        与「锁骨骨盒长度轴」这条射线的交点 —— 也就是沿射线走同样长的距离
        （骨长是 mmd2maxFitSegments 早先按 PMX 缩好的，这里不改它）。
-       代价：肩关节沿射线留在比模型肩点高约 1.9cm 处，UpperArm 骨盒随之偏一点。
        读不到轴/目标与 pivot 重合时返回 undefined = 用回 PMX 原目标，绝不返回猜的点。 */
     if clavNode == undefined do return undefined
     local base = clavNode.transform.translationpart
@@ -3274,6 +3184,61 @@ fn mmd2maxShoulderRayTarget clavNode pmxTarget =
     local ax = mmd2maxBipedAxis clavNode toTarget
     if ax == undefined do return undefined
     base + ax[2] * seg
+)
+
+/* 锁骨角度必须用真实肩关节回读。尝试绕世界轴转锁骨，失败仍按骨盒射线摆位。
+   仅在 Figure 模式下、摆上臂之前执行。保留锁骨根点和原段长，拒绝骨盒与关节分离。 */
+fn mmd2maxAimClavicle clavNode shoulderNode pmxShoulder =
+(
+    if clavNode == undefined or shoulderNode == undefined do return false
+    local baseP = clavNode.transform.translationpart
+    local oldP = shoulderNode.transform.translationpart
+    local oldAxes = mmd2maxBipedAxes clavNode
+    local src = oldP - baseP
+    local dst = pmxShoulder - baseP
+    local err0 = distance oldP pmxShoulder
+    if oldAxes == undefined or err0 < 0.02 do return false
+    if (length src) < 0.1 or (length dst) < 0.1 do return false
+    local rotAxis = cross src dst
+    local amount = atan2 (length rotAxis) (dot src dst)
+    if amount < 0.1 or amount > 35.0 do return false
+    rotAxis = normalize rotAxis
+    local msg = "  锁骨试转 " + clavNode.name + " 肩点偏差cm=" + (err0 as string)
+    for stepDeg in #(amount, (-amount)) do
+    (
+        local why = ""
+        try (in coordsys world (rotate clavNode (angleaxis stepDeg rotAxis)))
+        catch (why = getCurrentException() as string)
+        local nowP = shoulderNode.transform.translationpart
+        local shift = distance baseP clavNode.transform.translationpart
+        local err1 = distance nowP pmxShoulder
+        local ray = mmd2maxShoulderRayTarget clavNode pmxShoulder
+        local dRay = if ray == undefined then 1e9 else (distance nowP ray)
+        msg += " 转=" + (stepDeg as string) + "°→" + (err1 as string) + " 根移=" + (shift as string)
+        if why != "" do msg += " 异常=" + why
+        if why == "" and err1 < (err0 - 0.01) and shift < 0.005 and dRay < 0.005 do
+        (
+            mmd2maxLog (msg + " 已采用")
+            return true
+        )
+        /* 没动就不发反向命令。确实动过则按同一轴撤回，并核对原姿态。 */
+        local deltaDeg = mmd2maxAxisMoveDeg oldAxes (mmd2maxBipedAxes clavNode)
+        if shift > 0.001 or (distance oldP nowP) > 0.001 or deltaDeg > 0.05 do
+        (
+            local backErr = ""
+            try (in coordsys world (rotate clavNode (angleaxis (-stepDeg) rotAxis)))
+            catch (backErr = getCurrentException() as string)
+            if backErr != "" do throw ("锁骨试转回退失败 " + clavNode.name + " " + backErr)
+            local restoredDeg = mmd2maxAxisMoveDeg oldAxes (mmd2maxBipedAxes clavNode)
+            if (distance oldP shoulderNode.transform.translationpart) > 0.005 or \
+               (distance baseP clavNode.transform.translationpart) > 0.005 or \
+               restoredDeg < 0.0 or restoredDeg > 0.1 do
+                throw ("锁骨试转回退后不一致 " + clavNode.name)
+            msg += " 已回退"
+        )
+    )
+    mmd2maxLog (msg + " 保留射线")
+    false
 )
 
 fn mmd2maxFitScore root lines rowIds targetNames limbs =
@@ -3447,15 +3412,24 @@ fn mmd2maxRotatePass root lines rowIds targetNames limbs rotWay passNo onlyDir =
                         if node != undefined do
                         (
                             local b = mmd2maxStructErr node (normalize want)
-                            if b > MMD2MAX_DIRTOL do
+                            /* 腕、前臂最终落位后，微小旋转会沿三节指链累积。只在收尾校正
+                               手指，收敛轮与其他骨仍用原门槛。0.1 度约等于 6 cm 链尾 0.1 mm。 */
+                            local aimTol = MMD2MAX_DIRTOL
+                            local minGain = 0.5
+                            if onlyDir and (matchPattern t pattern:"* Finger*") do
                             (
-                                local r = mmd2maxRotateBoneToDir node want rotWay
+                                minGain = 0.05
+                                if aimTol > (2.0 * minGain) do aimTol = 2.0 * minGain
+                            )
+                            if b > aimTol do
+                            (
+                                local r = mmd2maxRotateBoneToDir node want rotWay minGain
                                 total += 1
                                 if r[3] != "" do errCount += 1
                                 if r[1] >= 0.0 and r[2] >= 0.0 do
                                 (
-                                    if r[2] < r[1] - 0.5 do better += 1
-                                    if r[2] >= r[1] - 0.5 do worse += 1
+                                    if r[2] < r[1] - minGain do better += 1
+                                    if r[2] >= r[1] - minGain do worse += 1
                                 )
                                 local rmsg = "  转角" + ((passNo as string) + ":") + t \
                                     + " 夹角=" + (r[1] as string) + "->" + (r[2] as string)
@@ -3530,6 +3504,19 @@ fn mmd2maxLogLocalBox tag node =
    把 MMD2MAX_FOOTREACH 配成 false ⇒ 「把骨盒远端拉到子关节」整段跳过，退回第十六轮（牙签 + 空 3.29cm）
    MMD2MAX_GAPTOL 是盒隙容差（厘米），只当判据用，不改变任何写法 */
 
+fn mmd2maxFootBoxVector raw =
+(
+    /* 脚盒截面、盒端接趾、沿轴回读必须用同一个方向。
+       踝高大于脚掌水平投影时，直接拿斜向量挑最长轴会选中竖轴。
+       保留水平距离，不能把投影再拉回三维长度。 */
+    if MMD2MAX_FOOTBOXFLAT do
+    (
+        local flatDir = [raw.x, raw.y, 0.0]
+        if (length flatDir) > 0.001 do return flatDir
+    )
+    raw
+)
+
 fn mmd2maxBoxFarEnd node axisIdx toward =
 (
     /* 骨盒沿 axisIdx、在 toward 那一侧的端面坐标（本地厘米，pivot 为原点）。
@@ -3542,7 +3529,8 @@ fn mmd2maxBoxFarEnd node axisIdx toward =
     local mn = bb[1]
     local mx = bb[2]
     local v = 0.0
-    if (dot axes[axisIdx] toward) >= 0.0 then ( v = mx[axisIdx] ) else ( v = mn[axisIdx] )
+    /* 上层已把长度轴正向对齐 toward。负向端面也须换成同一方向的距离。 */
+    if (dot axes[axisIdx] toward) >= 0.0 then ( v = mx[axisIdx] ) else ( v = -mn[axisIdx] )
     v
 )
 
@@ -3756,7 +3744,7 @@ fn mmd2maxApplyWidths root widths =
     /* 收缩手掌/手指的**横截面**（只动非长度轴，长度轴一律不碰）。
        为什么需要：Biped 默认手指很粗（本模型 2.39），网格手指直径只有 1.5~2，
        不收缩的话手指骨会明显比手指大一圈（用户截图）。
-       目标宽度来自 Python 侧对网格的实测（顶点到骨轴的垂距 30 分位 × 2）。
+       目标宽度来自 Python 侧逐节测得的直径，主控点不足时沿用近端宽度。
        长度轴在运行时判定（见 mmd2maxLengthAxisIndex），横截面取另外两轴的平均值。 */
     local adjusted = 0
     for item in widths do
@@ -3787,7 +3775,8 @@ fn mmd2maxApplyWidths root widths =
                        撑飞骨盒」的护栏；足盒接趾那边的倍率限幅本来就是 0.2~5。 */
                     if f < 0.20 do f = 0.20
                     if f > 1.50 do f = 1.50
-                    if (abs (f - 1.0)) > 0.05 do
+                    /* 判据只容许 2% 误差，跳过 5% 内的调整会让近似正确的骨盒过不了复核。 */
+                    if (abs (f - 1.0)) > 0.0001 do
                     (
                         for ai = 1 to 3 do if ai != lax do comps[ai] = comps[ai] * f
                         local wErr = ""
@@ -4034,7 +4023,7 @@ fn mmd2maxVerifyBoxes root limbs widths =
             if fnode != undefined and ballPos != undefined then
             (
                 local fp = fnode.transform.translationpart
-                local fv = ballPos - fp
+                local fv = mmd2maxFootBoxVector (ballPos - fp)
                 local fl = length fv
                 if fl > 0.5 then
                 (
@@ -4209,8 +4198,7 @@ fn mmd2maxVerifyToeShoe root limbs =
        再 load 回来，盒角差读到 5.72205e-06、#scale 差 4.76837e-07（H2）——所以快照
        不必自己再抄一张 #scale 表（H3 证明逐骨写回同样能复原，留作 .fig 失效的退路）；
      · `saveFigFile` 这个动作**自己**在进出 Figure 模式的翻转里把姿态挪走 2.13cm（H0）
-       /2.23cm（H4）。所以这里的存与读都先把模式** peek 回来再还原**，绝不在装配中途
-       写 `figureMode = false`（:2319 那条规则说的就是它）；
+       /2.23cm（H4）。所以只在当前已处于 Figure 模式时存取，前后读回，不主动翻转；
      · 重新存图能当新基准：扰动 18.74cm 之后 load 刚存的那份，三列读数 6.8e-05（H4）
        —— 这就是下面 self-test 每轮要复验的那件事。
    `.bip` 那条路是死的：收 controller 报模式错、收节点报类型错（H5），别再来试。
@@ -4221,40 +4209,39 @@ fn mmd2maxVerifyToeShoe root limbs =
 
 fn mmd2maxFigPath tag =
 (
-    /* 基准落在 OBJ 同一个目录（一轮一个目录），文件名纯 ASCII。
-       为什么不放系统临时目录：放那里就成了跨轮共享的状态，上一轮的 .fig 给这一轮
-       盖章正是 #21 那类事故的形状（判据读到了不属于本轮的产物）。
-       try/catch 一律语句形式 + 显式失败值（契约 rule 10：`local x = try (...)` 编译期
-       就死，探针里跑出过读数也不值得拿一整轮实跑去赌边界）。 */
-    local dir = undefined
-    try ( dir = getFilenamePath MMD2MAX_OBJ ) catch ( dir = undefined )
-    if dir == undefined or dir == "" do return undefined
-    dir + "mmd2max_rb_" + (tag as string) + ".fig"
-)
-
-fn mmd2maxFigCtrl bipRoot =
-(
-    local ctrl = undefined
-    try ( ctrl = bipRoot.controller ) catch ( ctrl = undefined )
-    ctrl
+    /* 同一份脚本可能多次运行。每次存图用独立文件，绝不复用旧基准。 */
+    local dir = getFilenamePath MMD2MAX_OBJ
+    if dir == undefined or dir == "" do throw "缺少回滚基准目录。"
+    local token = genGUID noBrackets:true
+    dir + "mmd2max_rb_" + tag + "_" + token + ".fig"
 )
 
 fn mmd2maxFigOp bipRoot figPath modeFlag =
 (
-    /* 存（true）或读（false）一份 .fig，并且**把调用方的 Figure 模式状态原样还回去**。
-       返回 #(成功?, 调用方原来在不在 Figure 模式里)；controller 拿不到时返回 #(false, false)。 */
-    local ctrl = mmd2maxFigCtrl bipRoot
-    if ctrl == undefined do return #(false, false)
-    local was = false
-    try ( was = ctrl.figureMode ) catch ( was = false )
-    local did = false
-    mmd2maxFigureMode ctrl true
-    if modeFlag then
-        did = try ( biped.saveFigFile ctrl figPath; true ) catch ( false )
-    else
-        did = try ( biped.loadFigFile ctrl figPath; true ) catch ( false )
-    mmd2maxFigureMode ctrl was
-    #(did, was)
+    /* 只读回当前模式。另验新文件确实写入，加载后再由调用方逐骨对照。 */
+    local ctrl = bipRoot.controller
+    if ctrl == undefined or ctrl.figureMode != true do return false
+    local resultState = false
+    if modeFlag do
+    (
+        if doesFileExist figPath do throw ("拒绝覆盖已有回滚文件 " + figPath)
+        resultState = biped.saveFigFile ctrl figPath
+        if resultState == false do return false
+    )
+    if not (doesFileExist figPath) do return false
+    if not ((getFileSize figPath) > 0) do return false
+    if not modeFlag do resultState = biped.loadFigFile ctrl figPath
+    resultState != false and ctrl.figureMode == true
+)
+
+fn mmd2maxFigRelease figPath =
+(
+    /* 只清理本轮确认存好的文件。回读失败时保留基准，方便恢复现场。 */
+    try
+    (
+        if not (deleteFile figPath) do mmd2maxLog ("无法清理临时回滚文件 " + figPath)
+    )
+    catch ( mmd2maxLog ("清理回滚文件失败 " + figPath + " " + (getCurrentException() as string)) )
 )
 
 fn mmd2maxMarkNode bipRoot targetName =
@@ -4345,6 +4332,31 @@ fn mmd2maxMarkGap markA markB =
     #(dPos, dBox, dScl, dAng)
 )
 
+fn mmd2maxFigVerify bipRoot limbs figPath baseline =
+(
+    /* 文件存在并不代表恢复了目标姿态。骨名、数量、局部轴都要可比，随后沿用
+       targets.ROLLBACK_TOL_CM / ROLLBACK_TOL_DEG 的上限，单测对照两端。 */
+    local currentMarks = mmd2maxMarkList bipRoot limbs
+    if baseline.count == 0 or currentMarks.count != baseline.count do
+        throw ("回滚前后骨骼数量不符 " + figPath)
+    for i = 1 to baseline.count do
+    (
+        if baseline[i][1] != currentMarks[i][1] do throw ("回滚前后骨名不符 " + figPath)
+        if baseline[i][5] == undefined or currentMarks[i][5] == undefined do
+            throw ("回滚骨骼局部轴无法读回 " + baseline[i][1] + " " + figPath)
+    )
+    local gap = mmd2maxMarkGap baseline currentMarks
+    local tolCm = 0.01
+    local tolDeg = 0.1
+    for k = 1 to 4 do
+    (
+        local limit = if k == 4 then tolDeg else tolCm
+        if not (gap[k] >= 0.0 and gap[k] <= limit) do
+            throw ("回滚基准不符，位置/盒/缩放/局部轴误差 " + (gap as string) + " " + figPath)
+    )
+    gap
+)
+
 fn mmd2maxRollbackSelfTest bipRoot limbs =
 (
     /* 每轮在**这一具真 Biped** 上把回滚载体跑通一次：拍基准 → 存图 → 把一根骨的骨盒
@@ -4360,14 +4372,8 @@ fn mmd2maxRollbackSelfTest bipRoot limbs =
        89.5 度的长度轴偏移，代价由双臂落位误差付。第 28 轮带上这一列再跑，它自己读 0.0
        —— 所以这一列量到的是「当场」，那条 89.5 度是延后结的账：自检通过 ≠ 这一轮没被碰。 */
     local marks0 = mmd2maxMarkList bipRoot limbs
-    if marks0.count == 0 do return undefined
-    local figPath = mmd2maxFigPath "selftest"
-    if figPath == undefined do return undefined
-    local savedOp = mmd2maxFigOp bipRoot figPath true
-    /* 装配中途本来就在 Figure 模式里，所以这里没有模式翻转。这一行读数回答的是
-       「裸的一次 saveFigFile 动不动场景」—— 探针那次 2.13cm 到底算存图还是算翻转，
-       只有在这里能被拆开。 */
-    local cost = mmd2maxMarkGap marks0 (mmd2maxMarkList bipRoot limbs)
+    local pertNode = undefined
+    local pertAxis = 0
     local pertName = ""
     for m in marks0 do
     (
@@ -4379,18 +4385,34 @@ fn mmd2maxRollbackSelfTest bipRoot limbs =
                 local lax = mmd2maxLengthAxisIndex node
                 if lax > 0 do
                 (
-                    mmd2maxScaleBoneAxis node lax 1.3
+                    pertNode = node
+                    pertAxis = lax
                     pertName = m[1]
                 )
             )
         )
     )
-    if pertName == "" do return undefined
-    local pert = mmd2maxMarkGap marks0 (mmd2maxMarkList bipRoot limbs)
+    if pertNode == undefined do throw "回滚自检找不到可用的骨骼和长度轴。"
+    local figPath = mmd2maxFigPath "selftest"
+    local savedOp = mmd2maxFigOp bipRoot figPath true
+    if not savedOp do throw ("回滚自检基准保存失败，未扰动骨骼 " + figPath)
+    local cost = mmd2maxFigVerify bipRoot limbs figPath marks0
+    /* 测量本身也可能出错。只要已经尝试扰动，就先恢复再传播测量错误。 */
+    local pert = undefined
+    local pertError = undefined
+    try
+    (
+        mmd2maxScaleBoneAxis pertNode pertAxis 1.3
+        pert = mmd2maxMarkGap marks0 (mmd2maxMarkList bipRoot limbs)
+    )
+    catch ( pertError = getCurrentException() as string )
     local loadOp = mmd2maxFigOp bipRoot figPath false
-    local back = mmd2maxMarkGap marks0 (mmd2maxMarkList bipRoot limbs)
-    try ( deleteFile figPath ) catch () -- 允许失败：删不掉只多留一个文件，读数已经落盘
-    #(savedOp[1], loadOp[1], pert[1], back[1], back[2], back[3], cost[1], pertName,
+    if not loadOp do throw ("回滚自检恢复失败，保留基准 " + figPath)
+    local back = mmd2maxFigVerify bipRoot limbs figPath marks0
+    mmd2maxFigRelease figPath
+    if pertError != undefined do throw ("回滚自检测量失败 " + pertError)
+    if not (pert[2] > 0 or pert[3] > 0) do throw "回滚自检未能改变骨盒或缩放。"
+    #(savedOp, loadOp, pert[1], back[1], back[2], back[3], cost[1], pertName,
       back[4])
 )
 
@@ -4528,12 +4550,16 @@ fn mmd2maxSetScale node s method =
 
 fn mmd2maxFitOnePair pnode cnode desired axis method =
 (
-    /* 单轴闭环：每轮重量当前距离再乘 desired/cur，最多 5 轮。返回 #(最终误差, 轴)。 */
+    /* 指骨长度仅 2~3 cm。通用 0.05 cm 早停会保留约 1% 的节长偏差。 */
+    /* 接近伸直时，两段长度相差 0.006 cm 也能把折膝支点推离目标 0.127 cm。
+       大腿和小腿都要收紧容差，避免绑定后的实际铰链与修形逆解错位。 */
+    local isLeg = (matchPattern pnode.name pattern:"* Thigh") or (matchPattern pnode.name pattern:"* Calf")
+    local fitEps = if isLeg then 0.00005 else if (matchPattern pnode.name pattern:"* Finger*") then 0.001 else 0.05
     for iter = 1 to 5 do
     (
         local cur = mmd2maxSegLen pnode cnode
         if cur < 0.0001 do exit
-        if (abs (cur - desired)) < 0.05 do exit
+        if (abs (cur - desired)) < fitEps do exit
         mmd2maxApplyScale pnode axis (desired / cur) method
     )
     local after = mmd2maxSegLen pnode cnode
@@ -4770,6 +4796,7 @@ fn mmd2maxPlaceBipedNodes root lines rowIds targetNames passList skipDir =
                             (
                                 local clavName = substituteString actual "UpperArm" "Clavicle"
                                 local clavNode = getNodeByName clavName exact:true
+                                mmd2maxAimClavicle clavNode node pos
                                 local rayTgt = mmd2maxShoulderRayTarget clavNode pos
                                 if rayTgt != undefined do
                                 (
@@ -5041,9 +5068,6 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
     /* 记录探针前的场景对象：delete 只删根节点，Biped 的子节点有可能残留成游离对象，
        残留的 Bip001 会让后续 getNodeByName 取到「旧的假骨架」——这是隐蔽的错位源。 */
     local beforeObjs = for o in objects collect o
-    /* 先把 Biped 接口整份反射出来（纯只读，不碰任何节点），这样同一轮里
-       「橡皮筋开关叫什么、参数怎么给」在日志/文件里就有答案，不用为它单开一轮。 */
-    mmd2maxLog (mmd2maxDumpBipedApi "Biped接口")
     local probeErr = ""
     try
     (
@@ -5068,173 +5092,60 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
             local leftV = lp - rp
             /* forward = left × up（up=+Z）；(a,b,0)×(0,0,1) = (b,-a,0) */
             probeAngle = atan2 (-leftV.x) leftV.y
-            /* 旋转接口探针（#27）：09:37 那轮的 结构向 表证明**骨盒不随 pivot 走** ——
-               整条脊柱 实测倾 全是 -0.0456（竖直）、手指全是 179.988（笔直朝下）、
-               Foot 实测倾 -90（平放），而同一行的 pivot偏差 只有 1e-5：落位全对，盒子不动。
-               上一轮 `#rot` 报 "Unknown transform type, unsupplied" ⇒ 不是「Biped 没有转角」，
-               是 token 猜错了：Max 自带的 scripts/BulletScripts/BsRetargetTools.ms 与
-               BsBipedTools.ms 里全是 `biped.setTransform node #rotation <quat> <bool>`
-               （Straighten 函数用它给 Toe 补 90°，Retarget 用它把源骨的 .transform.rotation
-               整个写进 Biped 骨）。这里把候选 token 逐个试 × 两种实参类型（point3 当欧拉角 /
-               quat），每次立刻回读局轴：**只有轴真的动了才算通**，并把通过的写法记进 rotWay。
-               末尾再试两条不经过 biped.setTransform 的路（直接写 .transform / rotate 命令）。
-               全部只碰这具必删的临时骨架。 */
-            /* 10:17 那轮补上的两条判据（当时的日志只有 p3/q 两个「立刻读数」，不够）：
-               1) **刷新后还在**才算通。`.transform=` 和 `rotate` 命令当时都读到 30 度，但那
-                  可能只是 MAXScript 自己的缓存 —— Biped 求解器下一次 update 完全能把 TM 按
-                  结构重算回去。所以每条路都再走 mmd2maxRefreshedMoveDeg（原值重发一次一直
-                  好用的 #pos + update 0）拿「留」值，>= 15 度才采用。
-               2) **要在 Figure 模式里测**。真骨架的转角 pass 就跑在
-                  `mmd2maxFigureMode root.controller true` 与 `false` 之间（跟 #scale/#pos 一样，
-                  Figure 模式里改的是结构性姿态，退出后同一条调用就成了做动作）。上一轮探针
-                  没开 Figure 模式，`#rotation` 读出 0.0 度很可能就是这个原因，不能算否决。
-                  这里先在 Figure 模式内测，退出后再补一次对照，两个数都进日志。 */
-            local figOn = false
-            local figErr = ""
-            try ( figOn = mmd2maxFigureMode probe.controller true ) catch ( figErr = (getCurrentException() as string) )
-            /* 10:34 最重要的一条：`eulerToQuat [0.0, 0.0, 30.0]` **自己就抛**
-               `Unable to convert: [0,0,30] to type: EulerAngles`（旧代码只打 errP，
-               这条一直藏在日志里）。也就是说 09:37/10:17 两轮看到的 `#rotation q=0.0度`
-               根本不是「Biped 不接受转角」—— 四元数压根没构造出来，`setTransform #rotation`
-               到今天一次都没被真正调用过。Max 自带 BsBipedTools.ms:1491 的写法是
-               `eulerToQuat (eulerAngles 0 y z) order:1`，照抄这个形式。 */
-            local q30 = undefined
-            try ( q30 = eulerToQuat (eulerAngles 0.0 0.0 30.0) order:1 ) catch () -- 允许失败：q30 留在 undefined ⇒ 下一行往 rotMsg 写「quat构造失败」，且每条 #rotation 路都被 `if q30 != undefined` 跳过（10:34 就是靠这两个数抓到 quat 根本没构造出来的）
-            local rotMsg = "  旋转接口探针：Figure模式=" + (figOn as string)
-            /* Figure 模式进不去 ⇒ 下面每一组「度/留」都是模式外测的，而 rotWay 的采用条件写的是
-               「Figure 模式内也留得住」。失败原文必须跟着这一行：figOn=false 不能同时表示
-               「没进去」和「进去了但返回 false」。 */
-            if figErr != "" do rotMsg = rotMsg + " 进Figure抛错=" + figErr
-            if q30 == undefined do rotMsg = rotMsg + " quat构造失败"
-            local tokList = #(#rotation, #rot, #rotate, #move, #worldRot, #rotEuler)
-            for ti = 1 to tokList.count do
+            if (mmd2maxFigureMode probe.controller true) then
             (
-                local tok = tokList[ti]
-                local ax0 = mmd2maxBipedAxes plf
-                local errP = "ok"
-                try ( biped.setTransform plf tok [0.0, 0.0, 30.0] false ) \
-                    catch ( errP = (getCurrentException() as string) )
-                local ax1 = mmd2maxBipedAxes plf
-                local mvP = mmd2maxAxisMoveDeg ax0 ax1
-                local errQ = "ok"
-                if q30 != undefined do
-                    try ( biped.setTransform plf tok q30 false ) \
-                        catch ( errQ = (getCurrentException() as string) )
-                local ax2 = mmd2maxBipedAxes plf
-                local mvQ = mmd2maxAxisMoveDeg ax1 ax2
-                local keepQ = mmd2maxRefreshedMoveDeg plf ax1
-                rotMsg = rotMsg + "  " + (tok as string) \
-                    + " p3=" + (mvP as string) + "度" \
-                    + " q=" + (mvQ as string) + "度/留=" + (keepQ as string) + "度"
-                if errP != "ok" do rotMsg = rotMsg + "  p3抛错=" + errP
-                if errQ != "ok" do rotMsg = rotMsg + "  q抛错=" + errQ
-                /* 谁把轴转过了 15 度（要的是 30 度，允许只转一半的部分生效）**并且**
-                   刷新后仍 >= 15 度，谁就是接口 */
-                if rotWay == undefined and mvQ >= 15.0 and keepQ >= 15.0 do
-                    rotWay = #bipedRotation
-            )
-            /* 两条不经过 biped.setTransform 的直写路，同样按「立刻 / 留」两个数判。
-               10:34 实测：Figure 模式内 `.transform=` 直写 **0.0度**（Biped 在 Figure 模式
-               里把外部直写整个忽略），而 `rotate` 命令 30.0度 且刷新后仍在 ⇒ 后者是唯一
-               被证实有效的写法，且它是**增量**的（绕世界轴转一个角度），吃不了绝对矩阵 ——
-               所以 rotWay 走到 #rotateCmd 时，转角 pass 必须换算成 轴+角度 再调它。 */
-            local axA = mmd2maxBipedAxes plf
-            local errTm = "ok"
-            try ( plf.transform = rotateZMatrix 30.0 * plf.transform ) \
-                catch ( errTm = (getCurrentException() as string) )
-            local axB = mmd2maxBipedAxes plf
-            local mvTm = mmd2maxAxisMoveDeg axA axB
-            local keepTm = mmd2maxRefreshedMoveDeg plf axA
-            local axC = mmd2maxBipedAxes plf
-            local errRot = "ok"
-            try ( rotate plf (angleaxis 30.0 [0.0, 0.0, 1.0]) ) \
-                catch ( errRot = (getCurrentException() as string) )
-            local axD = mmd2maxBipedAxes plf
-            local mvRot = mmd2maxAxisMoveDeg axC axD
-            local keepRot = mmd2maxRefreshedMoveDeg plf axC
-            rotMsg = rotMsg + "  .transform=" + (mvTm as string) + "度/留=" \
-                + (keepTm as string) + "度"
-            rotMsg = rotMsg + "  rotate命令=" + (mvRot as string) + "度/留=" \
-                + (keepRot as string) + "度"
-            if errTm != "ok" do rotMsg = rotMsg + "  TM抛错=" + errTm
-            if errRot != "ok" do rotMsg = rotMsg + " rotate抛错=" + errRot
-            if rotWay == undefined and keepTm >= 15.0 do rotWay = #tmAssign
-            if rotWay == undefined and keepRot >= 15.0 do rotWay = #rotateCmd
-            /* 退出 Figure 模式再对照一次 `#rotation`：如果「模式内留=0、模式外留>0」，
-               pass 的摆放位置就得重想；两个数并排放日志里，不用猜。 */
-            local figErrOut = ""
-            try ( mmd2maxFigureMode probe.controller false ) catch ( figErrOut = (getCurrentException() as string) )
-            local axE = mmd2maxBipedAxes plf
-            local errOut = "ok"
-            if q30 != undefined do
-                try ( biped.setTransform plf #rotation q30 false ) \
-                    catch ( errOut = (getCurrentException() as string) )
-            local axF = mmd2maxBipedAxes plf
-            local mvOut = mmd2maxAxisMoveDeg axE axF
-            local keepOut = mmd2maxRefreshedMoveDeg plf axE
-            rotMsg = rotMsg + "  退出Figure(#rotation)=" + (mvOut as string) \
-                + "度/留=" + (keepOut as string) + "度"
-            if errOut != "ok" do rotMsg = rotMsg + " 退出后抛错=" + errOut
-            if figErrOut != "" do rotMsg = rotMsg + " 退出Figure抛错=" + figErrOut
-            if rotWay != undefined do
-                rotMsg = rotMsg + "  采用=" + (rotWay as string)
-            mmd2maxLog rotMsg
-            /* ===== 橡皮筋基准：搬一个关节，子树到底跟多少 =====
-               「转角甩开子骨落位」「重摆吃掉子骨转角」这对拉扯的来源就是 Biped 在
-               Figure 模式里搬父关节会带着子树走。这里不调任何新接口，只把「跟了多少
-               厘米」量成一个数记进日志；等上面那份 biped_api.txt 给出橡皮筋开关的
-               真名，下一轮在同一处再量一次，两个数一比就知道那个开关管不管事
-               —— 判据照旧是行为，不是「调用没抛错」（#pos 就是接受参数而根本不转的先例）。
-               上面刚退出 Figure 模式，这里再进一次：真骨架的摆位/重摆全跑在模式内。 */
-            try ( mmd2maxFigureMode probe.controller true )
-            catch ( mmd2maxLog ("!! 橡皮筋基准没进成 Figure 模式，下面那几组「子跟」是模式外量的：" + (getCurrentException() as string)) )
-            local rbPairs = #()
-            append rbPairs #("L Calf", "L Foot")
-            append rbPairs #("L Foot", "L Toe0")
-            append rbPairs #("L Clavicle", "L UpperArm")
-            append rbPairs #("L Finger3", "L Finger31")
-            for pr in rbPairs do
-            (
-                local pNode = getNodeByName (probe.name + " " + pr[1]) exact:true
-                local cNode = getNodeByName (probe.name + " " + pr[2]) exact:true
-                if pNode != undefined and cNode != undefined do
+                rotWay = mmd2maxProbeFigureRotation plf
+                /* 保留父骨移动时子骨的跟随量，以及锁骨射线的独立实测。 */
+                local rbPairs = #()
+                append rbPairs #("L Calf", "L Foot")
+                append rbPairs #("L Foot", "L Toe0")
+                append rbPairs #("L Clavicle", "L UpperArm")
+                append rbPairs #("L Finger3", "L Finger31")
+                for pr in rbPairs do
                 (
-                    local p0 = pNode.transform.translationpart
-                    local c0 = cNode.transform.translationpart
-                    local rubErr = ""
-                    try ( biped.setTransform pNode #pos (p0 + [0.0, 0.0, 5.0]) false ) catch ( rubErr = (getCurrentException() as string) )
-                    local p1 = pNode.transform.translationpart
-                    local c1 = cNode.transform.translationpart
-                    local rubMsg = "  橡皮筋基准 " + pr[1] + "->" + pr[2] \
-                        + " 父动=" + ((distance p0 p1) as string) \
-                        + " 子跟=" + ((distance c0 c1) as string) + "cm"
-                    /* 「父动=0.0」既可能是 Biped 不跟、也可能是这句 #pos 压根没写进去，而这两种
-                       结论相反（前者=橡皮筋关不掉，后者=这段根本没测）⇒ 抛错原文进同一行。 */
-                    if rubErr != "" do rubMsg = rubMsg + " 搬父抛错=" + rubErr
-                    mmd2maxLog rubMsg
-                    /* 复位：不然后一对的读数被前一对污染 */
-                    try ( biped.setTransform pNode #pos p0 false )
-                    catch ( mmd2maxLog ("  橡皮筋复位失败 " + pr[1] + "：下一对读数带着这一对的 5cm 偏移，" + (getCurrentException() as string)) )
+                    local pNode = getNodeByName (probe.name + " " + pr[1]) exact:true
+                    local cNode = getNodeByName (probe.name + " " + pr[2]) exact:true
+                    if pNode != undefined and cNode != undefined do
+                    (
+                        local p0 = pNode.transform.translationpart
+                        local c0 = cNode.transform.translationpart
+                        local rubErr = ""
+                        try ( biped.setTransform pNode #pos (p0 + [0.0, 0.0, 5.0]) false ) catch ( rubErr = (getCurrentException() as string) )
+                        local p1 = pNode.transform.translationpart
+                        local c1 = cNode.transform.translationpart
+                        local rubMsg = "  橡皮筋基准 " + pr[1] + "->" + pr[2] \
+                            + " 父动=" + ((distance p0 p1) as string) \
+                            + " 子跟=" + ((distance c0 c1) as string) + "cm"
+                        /* 「父动=0.0」既可能是 Biped 不跟、也可能是这句 #pos 压根没写进去，而这两种
+                           结论相反（前者=橡皮筋关不掉，后者=这段根本没测）⇒ 抛错原文进同一行。 */
+                        if rubErr != "" do rubMsg = rubMsg + " 搬父抛错=" + rubErr
+                        mmd2maxLog rubMsg
+                        /* 复位：不然后一对的读数被前一对污染 */
+                        try ( biped.setTransform pNode #pos p0 false )
+                        catch ( mmd2maxLog ("  橡皮筋复位失败 " + pr[1] + "：下一对读数带着这一对的 5cm 偏移，" + (getCurrentException() as string)) )
+                    )
                 )
+                /* ===== b 方案的几何前提自检：肩点真的落在锁骨骨盒射线上吗 =====
+                   mmd2maxShoulderRayTarget 假定「UpperArm pivot = 锁骨 pivot + 骨盒长度轴 × 段长」。
+                   这条不成立的话 b 方案整个白做，所以先在弃用骨架上量：拿锁骨自己的轴去
+                   反推肩点，与真实肩点差多少厘米。差得远 = `mmd2maxBipedAxis` 挑错了轴，
+                   真骨架那遍就别信射线目标（它自己会退回 PMX 目标，但日志要看得见）。 */
+                local kNode = getNodeByName (probe.name + " L Clavicle") exact:true
+                local sNode = getNodeByName (probe.name + " L UpperArm") exact:true
+                if kNode != undefined and sNode != undefined do
+                (
+                    local sp = sNode.transform.translationpart
+                    local rayT = mmd2maxShoulderRayTarget kNode sp
+                    if rayT == undefined do
+                        mmd2maxLog "  锁骨射线自检：读不到骨盒长度轴（真骨架那遍会退回 PMX 目标）"
+                    if rayT != undefined do
+                        mmd2maxLog ("  锁骨射线自检 射线反推肩点 与 真实肩点差=" \
+                            + ((distance rayT sp) as string) + "cm")
+                )
+                if not (mmd2maxFigureMode probe.controller false) do
+                    mmd2maxLog "临时骨架未退出 Figure 模式，将随探针一起清理。"
             )
-            /* ===== b 方案的几何前提自检：肩点真的落在锁骨骨盒射线上吗 =====
-               mmd2maxShoulderRayTarget 假定「UpperArm pivot = 锁骨 pivot + 骨盒长度轴 × 段长」。
-               这条不成立的话 b 方案整个白做，所以先在弃用骨架上量：拿锁骨自己的轴去
-               反推肩点，与真实肩点差多少厘米。差得远 = `mmd2maxBipedAxis` 挑错了轴，
-               真骨架那遍就别信射线目标（它自己会退回 PMX 目标，但日志要看得见）。 */
-            local kNode = getNodeByName (probe.name + " L Clavicle") exact:true
-            local sNode = getNodeByName (probe.name + " L UpperArm") exact:true
-            if kNode != undefined and sNode != undefined do
-            (
-                local sp = sNode.transform.translationpart
-                local rayT = mmd2maxShoulderRayTarget kNode sp
-                if rayT == undefined do
-                    mmd2maxLog "  锁骨射线自检：读不到骨盒长度轴（真骨架那遍会退回 PMX 目标）"
-                if rayT != undefined do
-                    mmd2maxLog ("  锁骨射线自检 射线反推肩点 与 真实肩点差=" \
-                        + ((distance rayT sp) as string) + "cm")
-            )
-            try ( mmd2maxFigureMode probe.controller false ) catch () -- 允许失败：这个探针骨架紧接着就 delete 掉，模式没退也只留在一个即将消失的对象上；真骨架那遍自己会重设 Figure 模式
+            else mmd2maxLog "!! 探针未进入 Figure 模式，跳过旋转、子骨跟随和锁骨射线测试。"
         )
         delete probe
     )
@@ -5317,6 +5228,7 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
 
     local figOk = mmd2maxFigureMode root.controller true
     mmd2maxLog ("进入 Figure 模式：" + (figOk as string))
+    if not figOk do throw "Biped 未进入 Figure 模式，已停止结构调整。"
     /* pass 边界（M3）：注册表里每个 pass 收工时补一行 `pass/ran`，报告表的行序就是
        时间轴，Python 侧拿它做三件事 —— 顺序对不对（requires）、读数有没有被后来的
        pass 作废（invalidates ⇒ STALE）、每条读数是不是落在声明它的那一段里（归因）。
@@ -5371,7 +5283,7 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
             rbMsg = rbMsg + "（存图动作自身的扰动=" + (rb[7] as string) + "）"
             mmd2maxLog rbMsg
         )
-        else mmd2maxLog "回滚自检：基准拍不出来（骨名或输出目录不可用），本轮没有回滚载体"
+        else throw "回滚自检未返回可靠的基准。"
         mmd2maxReport "pass" "ran" "rollback_selftest" 1
     )
 
@@ -5612,10 +5524,11 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
                and footW > 0.05 and footH > 0.05 do
             (
                 local ankleP = fnode.transform.translationpart
-                local fl = distance ankleP ballPos
+                local footDelta = mmd2maxFootBoxVector (ballPos - ankleP)
+                local fl = length footDelta
                 if fl > 0.5 then
                 (
-                    local fdir = (ballPos - ankleP) / fl
+                    local fdir = footDelta / fl
                     /* 缩之前先把默认骨盒的两个角打出来：它挂在轴的哪一侧，决定
                        「框住脚跟」这件事到底是能做的还是几何上不可能的。 */
                     mmd2maxLogLocalBox ("足盒框 " + fName) fnode
@@ -5729,9 +5642,9 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
        这里绕同一根腿长轴把大腿 Z 对齐 bodyRight（膝从左右折修正为前后折）。两条 pass 都绕
        腿长轴转，顺序无关（绕同轴的旋转可交换）。修完腿链各点仍在原处，收尾重摆会把被牵连的
        踝/脚掌落位钉回 PMX 目标。 */
-    local legHinged = mmd2maxLegHingeFix root limbs rotWay
+    local legHinged = mmd2maxLegHingeFix root limbs rotWay false
     mmd2maxReport "pass" "ran" "leg_hinge" 1
-    if (lastAttempt > 0 or legRolled > 0) do
+    if (lastAttempt > 0 or legRolled > 0 or legHinged > 0) do
     (
         /* 收尾（2026-11-02 用户定「顺序换过来」）：**先全摆，再只转方向优先的骨**。
            旧写法是「重摆但整根跳过 #dir」，于是 #dir 的骨自上一遍父骨转角之后就再没人管：
@@ -5764,6 +5677,15 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
            所以 ran 排在 if 内部：没跑就不该有这一行。 */
         mmd2maxReport "pass" "ran" "finish_pose" 1
     )
+    /* 收尾全摆会重算近乎伸直的腿，尤其第一次要翻转 90° 以上的链。
+       再读一次实轴；修到容差内自行停，最多两次；终帧另有铰链复测。 */
+    if legHinged > 0 do
+    (
+        local legRefined = mmd2maxLegHingeFix root limbs rotWay true
+        mmd2maxLog ("收尾复核膝铰链 修正=" + (legRefined as string))
+    )
+    local legFinal = mmd2maxLegHingeFix root limbs rotWay true
+    mmd2maxLog ("收尾确认膝铰链 修正=" + (legFinal as string))
     /* ===== 脚趾复摆（#38）=====
        排在收尾**之后**、退出 figure 模式之前：收尾那两道写是最后动过链的地方，
        谁在它们之后被拽走就归谁管（round-10 实测 Toe0 被拽走 4.74cm，而收尾转角
@@ -5810,16 +5732,10 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
         if MMD2MAX_ROLLBACK do
         (
             rbFig = mmd2maxFigPath "foot"
-            if rbFig != undefined do
-            (
-                rbMarks = mmd2maxMarkList root limbs
-                local rbSave = mmd2maxFigOp root rbFig true
-                /* 存图失败不关掉整个守卫：基准（rbMarks）还在内存里，那三列「比动手前
-                   更远没有」照样量得到，照样要报。只是**退回**这一步没法做（没有图可读），
-                   所以下面那个 if 多加一个 rbSaveOk。把守卫整段关掉的话，这一轮就变成
-                   「什么都没量」，而「什么都没量」在这个项目里从来不是失败的意思。 */
-                rbSaveOk = rbSave[1]
-            )
+            rbMarks = mmd2maxMarkList root limbs
+            rbSaveOk = mmd2maxFigOp root rbFig true
+            if not rbSaveOk do throw ("足盒接趾基准保存失败，未调整足盒 " + rbFig)
+            mmd2maxFigVerify root limbs rbFig rbMarks
         )
         for item in limbs do
         (
@@ -5831,15 +5747,16 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
                 if frNode != undefined and frBall != undefined do
                 (
                     local frPivot = frNode.transform.translationpart
-                    local frLen = distance frPivot frBall
+                    local frDelta = mmd2maxFootBoxVector (frBall - frPivot)
+                    local frLen = length frDelta
                     if frLen > 0.5 then
                     (
-                        local frAx = mmd2maxBipedAxis frNode ((frBall - frPivot) / frLen)
+                        local frAx = mmd2maxBipedAxis frNode (frDelta / frLen)
                         if frAx == undefined then
                             mmd2maxLog ("  足盒接趾 " + frName + " 长度轴读不到，未拉")
                         else
                         (
-                            local r = mmd2maxFitBoneReach frNode frAx[1] frPivot frBall
+                            local r = mmd2maxFitBoneReach frNode frAx[1] frPivot (frPivot + frDelta)
                             if r == undefined then
                                 mmd2maxLog ("  足盒接趾 " + frName + " 骨盒读不到，未拉")
                             else
@@ -5881,11 +5798,7 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
            foot_reach_guard 那一段里，写在前面会被判成「由 foot_reach 那一段量的」。 */
         if MMD2MAX_ROLLBACK do
         (
-            /* 基准拍不出来（OBJ 目录不可用）时这一段什么都量不到，但**收工边界必须照报**：
-               漏报 ran 会被归因规则当成「这一段根本不存在」，那几条 `always` 读数于是报出
-               「必须出现的读数没有报」——那是真的，可它被埋在一句时间轴噪音里。这里让缺的
-               只是读数行（红），边界行自己别红。拍不出基准就编一个 0 假装量过，是这个
-               项目反复死掉的那条路，不走。 */
+            /* 存图成功才能走到这里。若需要回滚，文件与实际姿态均须验证成功才可复摆。 */
             if rbMarks != undefined then
             (
                 mmd2maxReport "rollback" "guard_saved" "-" rbSaveOk
@@ -5893,11 +5806,12 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
                 mmd2maxReport "rollback" "foot_after_cm" "-" rbAfter
                 mmd2maxReport "rollback" "foot_worse_bones" "-" rbWorse
                 mmd2maxReport "rollback" "guard_fired" "-" (rbWorse > 0)
-                if rbWorse > 0 and rbSaveOk then
+                if rbWorse > 0 then
                 (
                     local rbLoad = mmd2maxFigOp root rbFig false
-                    local rbBack = mmd2maxMarkGap rbMarks (mmd2maxMarkList root limbs)
-                    mmd2maxReport "rollback" "foot_restored" "-" rbLoad[1]
+                    if not rbLoad do throw ("足盒接趾恢复失败，保留基准 " + rbFig)
+                    local rbBack = mmd2maxFigVerify root limbs rbFig rbMarks
+                    mmd2maxReport "rollback" "foot_restored" "-" rbLoad
                     mmd2maxReport "rollback" "foot_restore_pos_cm" "-" rbBack[1]
                     mmd2maxReport "rollback" "foot_restore_box_cm" "-" rbBack[2]
                     mmd2maxReport "rollback" "foot_restore_scale_cm" "-" rbBack[3]
@@ -5916,9 +5830,9 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
                     rbOkMsg = rbOkMsg + "），不回滚"
                     mmd2maxLog rbOkMsg
                 )
-                try ( deleteFile rbFig ) catch () -- 允许失败：删不掉只多留一个文件，读数已经落盘
+                mmd2maxFigRelease rbFig
             )
-            else mmd2maxLog "足盒接趾守卫：基准拍不出来（OBJ 目录不可用），这一轮没有退回这条路"
+            else throw "足盒接趾缺少回滚基准。"
             mmd2maxReport "pass" "ran" "foot_reach_guard" 1
         )
         /* 上面每一刀 #scale 都把孩子沿轴推走一次，这里统一跟回 PMX 脚掌 */
@@ -6069,8 +5983,70 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
             + " 改善=" + (rotBetter as string) + " 未改善=" + (rotWorse as string) \
             + " 抛错=" + (rotErr as string))
 
-    mmd2maxFigureMode root.controller false
+    if not (mmd2maxFigureMode root.controller false) do
+        throw "Biped 未退出 Figure 模式，无法验收最终姿态。"
     mmd2maxReport "pass" "ran" "figure_exit" 1
+    /* 终帧统一回读。保留大腿局部 Z 与身体横轴的绝对点积，
+       同时用投影夹角检查屈膝方向，区分轴向正确和反向 180 度的情况。 */
+    local auditLT = getNodeByName (root.name + " L Thigh") exact:true
+    local auditRT = getNodeByName (root.name + " R Thigh") exact:true
+    local auditRight = [1.0, 0.0, 0.0]
+    if auditLT != undefined and auditRT != undefined do
+    (
+        local hipSpan = auditLT.transform.translationpart - auditRT.transform.translationpart
+        if (length hipSpan) > 0.001 do auditRight = normalize hipSpan
+    )
+    for auditRow in limbs where auditRow.count >= 5 do
+    (
+        if auditRow[5] == "leg" do
+        (
+            local auditT = getNodeByName (root.name + (substring auditRow[1] 7 -1)) exact:true
+            local auditK = getNodeByName (root.name + (substring auditRow[2] 7 -1)) exact:true
+            if auditT != undefined and auditK != undefined do
+            (
+                local auditAxes = mmd2maxBipedAxes auditT
+                if auditAxes == undefined do throw ("终帧膝铰链回读失败 " + auditRow[1])
+                mmd2maxReport "leg_hinge" "z_dot_bodyRight" auditRow[1] (abs (dot auditAxes[3] auditRight))
+                local auditLong = auditK.transform.translationpart - auditT.transform.translationpart
+                if (length auditLong) > 0.001 do
+                (
+                    auditLong = normalize auditLong
+                    local auditZ = auditAxes[3] - auditLong * (dot auditAxes[3] auditLong)
+                    local auditGoal = (-auditRight) + auditLong * (dot auditRight auditLong)
+                    if (length auditZ) > 0.01 and (length auditGoal) > 0.01 do
+                    (
+                        local auditDeg = atan2 (length (cross auditZ auditGoal)) (dot auditZ auditGoal)
+                        mmd2maxReport "leg_hinge" "angle_deg" auditRow[1] auditDeg
+                        local auditText = "  终帧膝铰链 " + auditRow[1] + " 偏角=" + (auditDeg as string) + "度"
+                        if auditRow[4] != undefined do
+                            auditText += " 膝偏差=" + ((distance auditK.transform.translationpart auditRow[4]) as string) + "cm"
+                        if auditDeg > MMD2MAX_HINGETOL do auditText += " 超过铰链角容差"
+                        mmd2maxLog auditText
+                    )
+                )
+            )
+        )
+        /* 与规格表按 mode=foot 的父节点取名一致。沿用最接近世界 -Y 的局部轴。 */
+        if auditRow[5] == "foot" do
+        (
+            local auditFoot = getNodeByName (root.name + (substring auditRow[1] 7 -1)) exact:true
+            if auditFoot != undefined do
+            (
+                local footAxes = mmd2maxBipedAxes auditFoot
+                if footAxes == undefined do throw ("终帧脚掌轴回读失败 " + auditRow[1])
+                local fmax = -1.0
+                local faxis = 0
+                for i = 1 to 3 do
+                (
+                    local axisDot = abs (dot footAxes[i] [0.0,-1.0,0.0])
+                    if axisDot > fmax do ( fmax = axisDot; faxis = i )
+                )
+                mmd2maxLog ("  脚掌朝前复检 " + auditRow[1] + " 朝前轴=局轴" + (faxis as string) \
+                    + " 朝前度=" + (fmax as string))
+                mmd2maxReport "leg_hinge" "foot_forward" auditRow[1] fmax
+            )
+        )
+    )
 
     /* ===== 脚骨「画出来的朝向」复核（#26 第二轮）=====
        第一版在这里比的是 (Toe0head - Foothead) 与 PMX 的 (つま先 - 足首) —— 那仍然是
@@ -6177,7 +6153,8 @@ fn mmd2maxBuildBiped lines rowIds targetNames bipedNodes =
                     local galong = dot useVec gAx[2]
                     local gmn = gbb[1]
                     local gmx = gbb[2]
-                    local gfar = if galong >= 0.0 then gmx[gi] else gmn[gi]
+                    /* gAx[2] 已指向子关节，galong 恒正，不能用它选本地盒的正负端。 */
+                    local gfar = if (dot fAxes[gi] gAx[2]) >= 0.0 then gmx[gi] else (-gmn[gi])
                     local cover = true
                     for k = 1 to 3 do
                     (
@@ -6550,6 +6527,511 @@ fn mmd2maxVerifyAccessoryDirs boneNodes =
     true
 )
 
+/* 按世界 Z 排序，只比较高度相近的骨头。只排附属骨的临时表，不动 Skin 的骨号。 */
+fn mmd2maxAccessoryByZ a b =
+(
+    if a[1].z < b[1].z then -1 else if a[1].z > b[1].z then 1 else 0
+)
+
+fn mmd2maxSizeAccessories entries =
+(
+    if entries.count == 0 do return 0
+    local meshes = mmd2maxMeshes()
+    local stature = 0.0
+    for obj in meshes do stature = amax stature (obj.max.z - obj.min.z)
+    if stature < 0.001 do stature = 160.0
+    local widthCap = stature * 0.0075
+    local gapShare = 0.46
+    local pickWidth = stature * 0.0018
+
+    /* 一行 = #(起点, Bone 节点, 段长, 角色)。改挂后再认父子，避免把链根认作末端。
+       不同链各占起点间距的 46% 以内。父子天然相接，共轴控制器则没有可用的间距。 */
+    if entries.count > 1 do qsort entries mmd2maxAccessoryByZ
+    local limits = for item in entries collect widthCap
+    local parents = for item in entries collect item[2].parent
+    local narrowed = 0
+    local tips = 0
+    for i = 1 to entries.count do
+    (
+        local item = entries[i]
+        local bone = item[2]
+        local segLen = item[3]
+        local pr = parents[i]
+        for j = (i + 1) to entries.count do
+        (
+            local other = entries[j]
+            if (other[1].z - item[1].z) * gapShare > widthCap do exit
+            if pr == other[2] or parents[j] == bone do continue
+            local gap = distance item[1] other[1]
+            if gap < 0.0001 do continue
+            limits[i] = amin limits[i] (gap * gapShare)
+            limits[j] = amin limits[j] (gap * gapShare)
+        )
+
+        /* 链根稍宽，沿链参考前一节长度，短末端保留可点选的截面。
+           只写 BoneGeometry 显示参数，禁止通过缩放节点来改变粗细。 */
+        local linked = (classOf pr) == BoneGeometry
+        local leaf = bone.children.count == 0
+        local distal = linked
+        if pr != undefined and not linked do
+            distal = (matchPattern pr.name pattern:"* Finger*") or (matchPattern pr.name pattern:"* Toe*")
+        local thick = segLen * 0.17
+        local taperPct = 46
+        if item[4] == "control" or item[4] == "morph" then
+        (
+            thick = amin (segLen * 0.12) (stature * 0.004)
+            taperPct = 20
+        )
+        else if leaf and distal then
+        (
+            thick = amin (segLen * 0.24) ((distance item[1] pr.transform.translationpart) * 0.12)
+            taperPct = 68
+            tips += 1
+        )
+        else if linked then
+        (
+            local span = amin (segLen * 2.0) (distance item[1] pr.transform.translationpart)
+            thick = segLen * 0.115 + span * 0.03
+            taperPct = 52
+        )
+        else if leaf do
+        (
+            thick = segLen * 0.14
+            taperPct = 58
+        )
+        thick = amin (segLen * 0.5) (amax pickWidth thick)
+        if limits[i] < widthCap and thick > limits[i] do narrowed += 1
+        thick = amax 0.001 (amin thick limits[i])
+        try
+        (
+            bone.width = thick
+            bone.height = thick
+            bone.taper = taperPct
+        )
+        catch ( mmd2maxLog ("附属骨显示尺寸写入失败 " + bone.name + "：" + (getCurrentException() as string)) )
+    )
+    mmd2maxLog ("附属骨显示尺寸：共 " + (entries.count as string) + " 根，末端 " + (tips as string) \
+        + " 根，按近邻间距收窄 " + (narrowed as string) + " 根")
+    entries.count
+)
+
+/* 腕捩/手捩用 Transform Script 驱动，投影与补偿均以 Biped 实际骨轴为准。
+   装好普通 Bone 父级后、Skin 捕获初始姿态前运行。 */
+fn mmd2maxTwistExpression =
+(
+    /* 两根垂直于骨轴的向量在绑定帧重合。投影矩阵的反对称项和迹
+       分别是 sin(twist)、cos(twist) 乘以同一个系数 1+cos(swing)。
+       纯摆动、父级共转与静止都保持绑定姿态。反折 180° 时扭转未定义，
+       回退绑定姿态。表达式仅用持久化的节点引用及常量，重开场景不依赖脚本。 */
+    local src = "(\n"
+    src += " local rs = 0.0\n"
+    src += " local rc = 0.0\n"
+    src += " if (isValidNode m2Ref and isValidNode m2Drv) do\n"
+    src += " (\n"
+    src += "  local r = m2Ref.transform\n"
+    src += "  local d = m2Drv.transform\n"
+    src += "  r.row4 = [0,0,0]\n"
+    src += "  d.row4 = [0,0,0]\n"
+    src += "  local ru = normalize (m2RU * r)\n"
+    src += "  local rv = normalize (m2RV * r)\n"
+    src += "  local du = normalize (m2DU * d)\n"
+    src += "  local dv = normalize (m2DV * d)\n"
+    src += "  local sn = (dot du rv) - (dot dv ru)\n"
+    src += "  local cs = (dot du ru) + (dot dv rv)\n"
+    src += "  if (sn*sn + cs*cs) > 1e-10 do\n"
+    src += "  (\n"
+    src += "   local a = (atan2 sn cs) * m2Gain\n"
+    src += "   rs = sin a\n"
+    src += "   rc = (cos a) - 1.0\n"
+    src += "  )\n"
+    src += " )\n"
+    for k = 1 to 4 do
+    (
+        local idx = k as string
+        src += " local p" + idx + " = m2B" + idx + " + (m2R" + idx + " * rc) + (m2T" + idx + " * rs)\n"
+    )
+    src += " matrix3 p1 p2 p3 p4\n"
+    src += ")\n"
+    src
+)
+
+fn mmd2maxBindArmTwist boneNode startNode endNode upperArm fraction =
+(
+    local refNode = if upperArm then startNode.parent else startNode
+    local drvNode = if upperArm then startNode else endNode
+    if not (isValidNode refNode and isValidNode drvNode) do throw ("捩骨缺少驱动 " + boneNode.name)
+    if boneNode.parent != startNode do throw ("捩骨实际父级不符 " + boneNode.name)
+    for srcNode in #(refNode, drvNode) do
+    (
+        local ancestor = srcNode
+        while ancestor != undefined do
+        (
+            if ancestor == boneNode do throw ("捩骨驱动成环 " + boneNode.name)
+            ancestor = ancestor.parent
+        )
+    )
+    /* 上臂父节点已经带了全量肩轴旋转，所以抵消 (1-f)。
+       前臂继承了屈肘，只另外跟随 f 份的手腕轴向转动。 */
+    local gain = if upperArm then (fraction - 1.0) else fraction
+    if gain == 0.0 do return false
+    local axisWorld = endNode.transform.row4 - startNode.transform.row4
+    if (length axisWorld) < 0.0001 do throw ("捩骨起止重合 " + boneNode.name)
+    axisWorld = normalize axisWorld
+    local guide = if (abs axisWorld.z) < 0.9 then [0,0,1] else [0,1,0]
+    local u = normalize (cross axisWorld guide)
+    local v = normalize (cross axisWorld u)
+    local tmBase = startNode.transform
+    local tmRef = refNode.transform
+    local tmDrv = drvNode.transform
+    tmBase.row4 = [0,0,0]
+    tmRef.row4 = [0,0,0]
+    tmDrv.row4 = [0,0,0]
+    local origCtrl = boneNode.transform.controller
+    local beforeTM = boneNode.transform
+    local restLocal = beforeTM * (inverse startNode.transform)
+    local baseInv = inverse tmBase
+    local refInv = inverse tmRef
+    local drvInv = inverse tmDrv
+    local stage = "prepare"
+    local reason = ""
+    try
+    (
+        with animate off
+        (
+            stage = "controller"
+            local ctrl = transform_script()
+            stage = "nodes"
+            ctrl.addNode "m2Ref" refNode
+            ctrl.addNode "m2Drv" drvNode
+            stage = "gain"
+            ctrl.addConstant "m2Gain" gain
+            stage = "basis"
+            ctrl.addConstant "m2RU" (u * refInv)
+            ctrl.addConstant "m2RV" (v * refInv)
+            ctrl.addConstant "m2DU" (u * drvInv)
+            ctrl.addConstant "m2DV" (v * drvInv)
+            /* 用 Rodrigues 公式预分解局部矩阵的 4 行。第 4 行是相对近端关节
+               的位置。扭转辅助骨若与实际 Biped 轴稍有偏心，也围绕同一轴转动。
+               仅旋转其朝向会使皮肤与手环围绕各自的偏心枢轴旋转。 */
+            for k = 1 to 4 do
+            (
+                local idx = k as string
+                local vec = restLocal[k] * tmBase
+                local radial = vec - (axisWorld * (dot axisWorld vec))
+                local tangent = cross axisWorld vec
+                ctrl.addConstant ("m2B" + idx) restLocal[k]
+                ctrl.addConstant ("m2R" + idx) (radial * baseInv)
+                ctrl.addConstant ("m2T" + idx) (tangent * baseInv)
+            )
+            stage = "expression"
+            ctrl.setExpression (mmd2maxTwistExpression())
+            stage = "attach"
+            boneNode.transform.controller = ctrl
+            local afterTM = boneNode.transform
+            for k = 1 to 4 do
+                if (distance beforeTM[k] afterTM[k]) > 0.001 do throw "绑定姿态变化"
+        )
+    )
+    catch
+    (
+        reason = stage + " " + (getCurrentException() as string)
+        try (reason += "\n" + (getCurrentExceptionStackTrace() as string)) catch (reason += " (trace unavailable)")
+    )
+    if reason != "" do
+    (
+        with animate off (boneNode.transform.controller = origCtrl)
+        throw ("捩骨驱动安装失败 " + boneNode.name + " " + reason)
+    )
+    true
+)
+
+fn mmd2maxInstallArmTwists lines nodes =
+(
+    if (findItem lines[1] "twist_target") == 0 and (findItem lines[1] "twist_fraction") == 0 do return 0
+    local cTarget = mmd2maxColPos lines "twist_target"
+    local cFraction = mmd2maxColPos lines "twist_fraction"
+    local cParent = mmd2maxColPos lines "parent"
+    local cBiped = mmd2maxColPos lines "biped_target"
+    local rows = mmd2maxRows lines
+    if rows.count != nodes.count do throw "捩骨行号与节点数不匹配"
+    local activeCount = 0
+    local inheritedCount = 0
+    for i = 1 to rows.count do
+    (
+        local row = rows[i]
+        if row.count < cTarget or row.count < cFraction do throw "捩骨字段不完整"
+        local targetIndex = row[cTarget] as integer
+        if targetIndex == -1 do continue
+        local endId = targetIndex + 1
+        local startId = (row[cParent] as integer) + 1
+        local fraction = row[cFraction] as float
+        if startId < 1 or startId > nodes.count or endId < 1 or endId > nodes.count do throw "捩骨引用越界"
+        if not (fraction > 0.0 and fraction <= 1.0) do throw "捩骨继承比例越界"
+        if (classOf nodes[i]) != BoneGeometry do throw "捩骨驱动只能安装在独立 Bone 上"
+        local startName = rows[startId][cBiped]
+        local endName = rows[endId][cBiped]
+        local upperArm = false
+        local validPair = false
+        for prefix in #("Bip001 L ", "Bip001 R ") do
+        (
+            if startName == (prefix + "UpperArm") and endName == (prefix + "Forearm") do
+            (
+                upperArm = true
+                validPair = true
+            )
+            if startName == (prefix + "Forearm") and endName == (prefix + "Hand") do validPair = true
+        )
+        if not validPair do throw ("捩骨两端无效 " + startName + " / " + endName)
+        if mmd2maxBindArmTwist nodes[i] nodes[startId] nodes[endId] upperArm fraction then
+            activeCount += 1
+        else inheritedCount += 1
+    )
+    if (activeCount + inheritedCount) > 0 do mmd2maxLog ("手臂捩骨：轴向控制器 " \
+        + (activeCount as string) + "，直接随上臂 " + (inheritedCount as string))
+    (activeCount + inheritedCount)
+)
+
+/* 主控、跟随骨、自动扭转和无权重末端分开显示，方便动画师在层管理器中独立隔离。
+   只改图层与辅助骨线框色，保留 Biped 原有控制器、父级、选择和锁定状态。 */
+/* 适用于 Biped 近端骨下的独立膝盖校正骨。
+   绑定时用 Foot 的枢轴定小腿长度轴，求值只依赖 Thigh 和 Calf。
+   适配现有 PMX ひざ補助时 push90cm 传 0.0。 */
+fn mmd2maxKneeCorrectorExpression =
+(
+    local src = "(\n"
+    src += " local rel = matrix3 knB1 knB2 knB3 knB4\n"
+    src += " if (isValidNode knThigh and isValidNode knCalf) do\n"
+    src += " (\n"
+    src += "  local t = knThigh.transform\n"
+    src += "  local c = knCalf.transform\n"
+    src += "  local kp = c.row4\n"
+    src += "  local ta = copy t\n"
+    src += "  ta.row4 = [0,0,0]\n"
+    src += "  c.row4 = [0,0,0]\n"
+    src += "  local a = kp - t.row4\n"
+    src += "  local b = knLower * c\n"
+    src += "  local h = knHinge * ta\n"
+    src += "  if (length a) > 1e-6 and (length b) > 1e-6 do\n"
+    src += "  (\n"
+    src += "   a = normalize a\n"
+    src += "   b = normalize b\n"
+    src += "   local f = cross a h\n"
+    src += "   if (length f) > 1e-6 do\n"
+    src += "   (\n"
+    src += "    f = normalize f\n"
+    src += "    local sn = -(dot b f)\n"
+    src += "    local cs = dot a b\n"
+    src += "    if (sn*sn + cs*cs) > 1e-10 do\n"
+    src += "    (\n"
+    src += "     local delta = (atan2 sn cs) - knBindDeg\n"
+    src += "     if delta > 180.0 do delta -= 360.0\n"
+    src += "     if delta < -180.0 do delta += 360.0\n"
+    src += "     local halfDeg = knBindDeg * 0.5 + delta * knFraction\n"
+    src += "     local xdir = (a * (cos halfDeg)) - (f * (sin halfDeg))\n"
+    src += "     local ydir = (f * (cos halfDeg)) + (a * (sin halfDeg))\n"
+    src += "     local zdir = normalize (cross xdir ydir)\n"
+    src += "     local push = if delta > 0.0 then (knPush90 * (1.0 - (cos delta))) else 0.0\n"
+    src += "     local posNow = kp + (knPivot * ta) + (ydir * push)\n"
+    src += "     local frameNow = matrix3 xdir ydir zdir posNow\n"
+    src += "     local orient = matrix3 knO1 knO2 knO3 [0,0,0]\n"
+    src += "     rel = orient * frameNow * (inverse t)\n"
+    src += "    )\n"
+    src += "   )\n"
+    src += "  )\n"
+    src += " )\n"
+    src += " rel\n"
+    src += ")\n"
+    src
+)
+
+fn mmd2maxBindKneeCorrector correctorNode thigh calf foot push90cm fraction:0.5 forwardWorld:undefined =
+(
+    if forwardWorld == undefined do forwardWorld = [0,-1,0]
+    if not (isValidNode correctorNode and isValidNode thigh and isValidNode calf and isValidNode foot) do
+        throw "膝盖校正骨的节点不齐"
+    if (classOf correctorNode) != BoneGeometry or correctorNode.parent != thigh do
+        throw ("膝盖校正骨必须是大腿的独立 Bone 子节点 " + correctorNode.name)
+    if thigh == calf or calf == foot or thigh == foot do throw "膝盖校正骨的驱动链重复"
+    for checkNode in #(thigh,calf,foot) do
+    (
+        local cursorNode = checkNode
+        while cursorNode != undefined do
+        (
+            if cursorNode == correctorNode do throw ("膝盖校正骨驱动成环 " + correctorNode.name)
+            cursorNode = cursorNode.parent
+        )
+    )
+    local beforeTM = correctorNode.transform
+    local origCtrl = correctorNode.transform.controller
+    local tmThigh = thigh.transform
+    local tmCalf = calf.transform
+    local kneePos = tmCalf.row4
+    local a = kneePos - tmThigh.row4
+    local b = foot.transform.row4 - kneePos
+    if (length a) < 1e-5 or (length b) < 1e-5 do throw ("膝盖校正骨所在肢段过短 " + correctorNode.name)
+    a = normalize a
+    b = normalize b
+    /* 膝铰链取实际 Biped 大腿局部 Z。只在绑定时用角色前向统一两侧轴号。
+       绑定后不再读取任何世界固定方向，整条腿或整个角色扭身时校正轴跟随。 */
+    local hint = cross forwardWorld a
+    if (length hint) < 1e-5 do throw ("膝盖前向与大腿平行 " + correctorNode.name)
+    hint = normalize hint
+    local h = tmThigh.row3 - (a * (dot tmThigh.row3 a))
+    if (length h) < 1e-5 then h = hint else h = normalize h
+    if (dot h hint) < 0.0 do h = -h
+    local f = normalize (cross a h)
+    local sn = -(dot b f)
+    local cs = dot a b
+    if (sn*sn + cs*cs) < 1e-8 do throw ("膝盖静止姿态偏离屈伸平面 " + correctorNode.name)
+    local bindDeg = atan2 sn cs
+    local halfDeg = bindDeg * 0.5
+    local xdir = (a * (cos halfDeg)) - (f * (sin halfDeg))
+    local ydir = (f * (cos halfDeg)) + (a * (sin halfDeg))
+    local zdir = normalize (cross xdir ydir)
+    /* 行向量下，先在绑定膝框架中存下辅助骨原始姿态。
+       只旋转前三行。若 PMX 枢轴略偏离实际膝点，该偏移随大腿，不绕膝画弧。 */
+    local bindFrame = matrix3 xdir ydir zdir beforeTM.row4
+    local orient = beforeTM * (inverse bindFrame)
+    local bindLocal = beforeTM * (inverse tmThigh)
+    tmThigh.row4 = [0,0,0]
+    tmCalf.row4 = [0,0,0]
+    local thighInv = inverse tmThigh
+    local stage = "controller"
+    local reason = ""
+    try
+    (
+        with animate off
+        (
+            local ctrl = transform_script()
+            stage = "nodes"
+            ctrl.addNode "knThigh" thigh
+            ctrl.addNode "knCalf" calf
+            stage = "constants"
+            ctrl.addConstant "knPush90" (push90cm as float)
+            ctrl.addConstant "knFraction" (fraction as float)
+            ctrl.addConstant "knBindDeg" bindDeg
+            ctrl.addConstant "knHinge" (h * thighInv)
+            ctrl.addConstant "knLower" (b * (inverse tmCalf))
+            ctrl.addConstant "knPivot" ((beforeTM.row4 - kneePos) * thighInv)
+            for k = 1 to 4 do ctrl.addConstant ("knB" + (k as string)) bindLocal[k]
+            for k = 1 to 3 do ctrl.addConstant ("knO" + (k as string)) orient[k]
+            stage = "expression"
+            ctrl.setExpression (mmd2maxKneeCorrectorExpression())
+            stage = "attach"
+            correctorNode.transform.controller = ctrl
+            local afterTM = correctorNode.transform
+            for k = 1 to 4 do
+                if (distance beforeTM[k] afterTM[k]) > 0.001 do throw "膝盖校正骨静止姿态发生变化"
+        )
+    )
+    catch
+    (
+        reason = stage + " " + (getCurrentException() as string)
+        try ( reason += "\n" + (getCurrentExceptionStackTrace() as string) ) catch ( reason += " (trace unavailable)" )
+    )
+    if reason != "" do
+    (
+        with animate off (correctorNode.transform.controller = origCtrl)
+        throw ("膝盖校正骨驱动安装失败 " + correctorNode.name + " " + reason)
+    )
+    true
+)
+
+/* 只对导出时已验证的行装驱动。
+   knee_target 指向同侧 Calf 行（0 基），其余行 -1。knee_push_cm 可省略。 */
+fn mmd2maxInstallKneeCorrectors lines nodes =
+(
+    if (findItem lines[1] "knee_target") == 0 do return 0
+    local rows = mmd2maxRows lines
+    if rows.count != nodes.count do throw "膝盖校正骨节点和表格行数不一致"
+    local cTarget = mmd2maxColPos lines "knee_target"
+    local cFraction = mmd2maxColPos lines "knee_fraction"
+    local cPush = if (findItem lines[1] "knee_push_cm") > 0 then (mmd2maxColPos lines "knee_push_cm") else 0
+    local cParent = mmd2maxColPos lines "parent"
+    local cBiped = mmd2maxColPos lines "biped_target"
+    local countBound = 0
+    for i = 1 to rows.count do
+    (
+        local row = rows[i]
+        if row.count < cTarget or row.count < cPush or row.count < cFraction do throw "膝盖校正骨表行缺少驱动字段"
+        local targetIndex = row[cTarget] as integer
+        if targetIndex == -1 do continue
+        local calfId = targetIndex + 1
+        local thighId = (row[cParent] as integer) + 1
+        if thighId < 1 or thighId > nodes.count or calfId < 1 or calfId > nodes.count do throw "膝盖校正骨索引越界"
+        local prefix = ""
+        for side in #("Bip001 L ","Bip001 R ") do
+        (
+            if rows[thighId][cBiped] == (side + "Thigh") and rows[calfId][cBiped] == (side + "Calf") do prefix = side
+        )
+        if prefix == "" do throw ("膝盖辅助骨的父级和目标必须是同侧大腿与小腿 " + nodes[i].name)
+        local footId = 0
+        for k = 1 to rows.count do
+        (
+            if rows[k][cBiped] == (prefix + "Foot") do
+            (
+                if footId != 0 do throw ("同侧踝关节映射重复 " + prefix)
+                footId = k
+            )
+        )
+        if footId == 0 do throw ("膝盖辅助骨缺少踝关节 " + prefix)
+        local push90 = if cPush > 0 then (row[cPush] as float) else 0.0
+        local factor = row[cFraction] as float
+        if factor == undefined or factor <= 0.0 or factor >= 1.0 do throw "膝盖辅助骨的继承比例无效"
+        mmd2maxBindKneeCorrector nodes[i] nodes[thighId] nodes[calfId] nodes[footId] push90 fraction:factor
+        countBound += 1
+        mmd2maxLog ("膝盖继承驱动 " + nodes[i].name + "，比例 " + (factor as string) + "，90 度前推 " + (push90 as string) + " cm")
+    )
+    countBound
+)
+
+fn mmd2maxRigLayer label =
+(
+    local rigLayer = LayerManager.getLayerFromName label
+    if rigLayer == undefined do rigLayer = LayerManager.newLayerFromName label
+    if rigLayer == undefined do throw ("无法新建骨架图层 " + label)
+    rigLayer
+)
+
+fn mmd2maxOrganizeRig lines nodes =
+(
+    local rows = mmd2maxRows lines
+    local cSkin = mmd2maxColPos lines "skin_flag"
+    local cTwist = if (findItem lines[1] "twist_target") == 0 then 0 else (mmd2maxColPos lines "twist_target")
+    local cKnee = if (findItem lines[1] "knee_target") == 0 then 0 else (mmd2maxColPos lines "knee_target")
+    local labels = #("mmd2max_01_Biped", "mmd2max_02_Accessories", "mmd2max_03_Twist", "mmd2max_04_Tips", "mmd2max_05_Knee")
+    local groups = #(#(),#(),#(),#(),#())
+    for i = 1 to nodes.count do
+    (
+        local bn = nodes[i]
+        if bn == undefined do continue
+        local groupId = 1
+        if (classOf bn) == BoneGeometry do
+        (
+            groupId = 2
+            if (rows[i][cSkin] == "0") and bn.children.count == 0 do groupId = 4
+            if cTwist > 0 do if (rows[i][cTwist] as integer) >= 0 do groupId = 3
+            if cKnee > 0 do if (rows[i][cKnee] as integer) >= 0 do groupId = 5
+        )
+        append groups[groupId] bn
+    )
+    for obj in objects where (classOf obj) == Biped_Object do appendIfUnique groups[1] obj
+    for k = 1 to groups.count where groups[k].count > 0 do
+    (
+        local dest = mmd2maxRigLayer labels[k]
+        local assigned = 0
+        for bn in groups[k] do
+        (
+            dest.addNode bn
+            if k == 3 do bn.wirecolor = color 246 167 70
+            if k == 5 do bn.wirecolor = color 60 210 168
+            if k == 4 do bn.wirecolor = color 143 158 177
+            if bn.layer.name == labels[k] do assigned += 1
+        )
+        mmd2maxLog ("  骨架分层 " + labels[k] + " " + (assigned as string) + "/" + (groups[k].count as string))
+    )
+)
+
 fn mmd2maxCreateBones =
 (
     /* lines = bones.tsv 的表对象 #(列名, 列号, 数据行)，rows = 其中的数据行。
@@ -6565,6 +7047,8 @@ fn mmd2maxCreateBones =
     local cTailY = mmd2maxColPos lines "tail_y"
     local cTailZ = mmd2maxColPos lines "tail_z"
     local cMaxParent = mmd2maxColPos lines "max_parent"
+    local cRole = 0
+    if (findItem lines[1] "role") > 0 do cRole = mmd2maxColPos lines "role"
     mmd2maxLog ("读取骨骼数：" + (rows.count as string))
     /* 先创建 Biped，人形骨的位置预留给 Biped 节点 */
     local bipedNodes = #()
@@ -6578,6 +7062,7 @@ fn mmd2maxCreateBones =
     bipedRoot = mmd2maxBuildBiped lines rowIds targetNames bipedNodes
 
     local nodes = #()
+    local accessories = #()
     disableSceneRedraw()
     for p in rows do
     (
@@ -6609,17 +7094,8 @@ fn mmd2maxCreateBones =
                 if abs (dot xaxis ref) > 0.99 do ref = [0.0, 1.0, 0.0]
                 local zaxis = normalize (cross xaxis ref)
                 local bone = BoneSys.createBone head (head + xaxis * len) zaxis
-                /* 不显式设置的话，Max 的骨骼显示尺寸会取默认值，
-                   短骨骼会显示为巨大的锥体。按骨长比例设置宽高。 */
-                local thickness = len * 0.2
-                if thickness < 0.001 do thickness = 0.001
-                try
-                (
-                    bone.width = thickness
-                    bone.height = thickness
-                    bone.taper = 90
-                )
-                catch () -- 允许失败：这三条是 BoneGeometry 的显示胖瘦/锥度，骨盒回读与 bone_rb 量的是世界变换与局部轴，不读显示属性；写不进去只是视口里那根骨按 Max 默认粗细显示
+                local boneRole = if cRole > 0 then p[cRole] else "skeleton"
+                append accessories #(head, bone, len, boneRole)
                 append nodes bone
             )
         )
@@ -6678,11 +7154,18 @@ fn mmd2maxCreateBones =
             )
         )
     )
+    local displayError = undefined
+    try ( mmd2maxSizeAccessories accessories ) catch ( displayError = getCurrentException() )
     enableSceneRedraw()
+    if displayError != undefined do throw displayError
     mmd2maxLog ("已创建骨骼：" + (nodes.count as string))
 
     /* 诊断：统计附属骨的父级构成，确认「附属骨挂到最近人形骨」确实生效，
        而不是散落在场景根下。 */
+    mmd2maxInstallArmTwists lines nodes
+    mmd2maxInstallKneeCorrectors lines nodes
+    try ( mmd2maxOrganizeRig lines nodes )
+    catch ( mmd2maxLog ("骨架分层未完成 " + (getCurrentException() as string)) )
     mmd2maxLogAccessoryStats nodes
     mmd2maxReport "pass" "ran" "accessory_build" 1
     nodes
@@ -6730,6 +7213,266 @@ fn mmd2maxSkinPrime meshObj skinMod =
     mmd2maxSkinReadable skinMod
 )
 
+/* 给独立的膝盖 Morpher 安装 Float Script。Morpher 与通道目标由调用方创建。
+   控制器只持久化同侧的大腿、小腿及绑定常量，重新加载场景不依赖外部函数。 */
+fn mmd2maxKneeMorphDriverExpression =
+(
+    local src = "(\n"
+    src += " local weight = 0.0\n"
+    src += " if (isValidNode kmThigh and isValidNode kmCalf) do\n"
+    src += " (\n"
+    src += "  local t = kmThigh.transform\n"
+    src += "  local c = kmCalf.transform\n"
+    src += "  local a = c.row4 - t.row4\n"
+    src += "  t.row4 = [0,0,0]\n"
+    src += "  c.row4 = [0,0,0]\n"
+    src += "  local b = kmLower * c\n"
+    src += "  local f = cross a (kmHinge * t)\n"
+    src += "  if (length a) > 1e-6 and (length b) > 1e-6 and (length f) > 1e-6 do\n"
+    src += "  (\n"
+    src += "   b = normalize b\n"
+    src += "   local sn = -(dot b (normalize f))\n"
+    src += "   local cs = dot b (normalize a)\n"
+    src += "   if (sn*sn + cs*cs) > 1e-10 do\n"
+    src += "   (\n"
+    src += "    local delta = (atan2 sn cs) - kmBindDeg\n"
+    src += "    if delta > 180.0 do delta -= 360.0\n"
+    src += "    if delta <= -180.0 do delta += 360.0\n"
+    src += "    if delta > kmBegin do\n"
+    src += "    (\n"
+    src += "     if delta < kmPeak then weight = (delta - kmBegin) / (kmPeak - kmBegin)\n"
+    src += "     else if kmEnd == kmPeak then weight = 1.0\n"
+    src += "     else if delta < kmEnd do weight = (kmEnd - delta) / (kmEnd - kmPeak)\n"
+    src += "    )\n"
+    src += "   )\n"
+    src += "  )\n"
+    src += " )\n"
+    src += " weight * 100.0\n"
+    src += ")\n"
+    src
+)
+
+fn mmd2maxDriveKneeChannel morpherMod channel thigh calf foot beginDeg peakDeg endDeg =
+(
+    if (classOf morpherMod) != Morpher do throw "膝盖驱动需要独立的 Morpher 修改器"
+    if channel < 1 or channel > 100 do throw "膝盖 Morpher 通道索引越界"
+    if not (beginDeg >= 0.0 and beginDeg < peakDeg and peakDeg <= endDeg and endDeg <= 180.0) do
+        throw "膝盖驱动角度需满足 0 <= begin < peak <= end <= 180"
+    if not (isValidNode thigh and isValidNode calf and isValidNode foot) do throw "膝盖驱动缺少同侧腿骨"
+    if thigh == calf or calf == foot or thigh == foot do throw "膝盖驱动骨链重复"
+    if not (WM3_MC_HasData morpherMod channel) do throw ("膝盖 Morpher 通道未建好 " + (channel as string))
+    local tmThigh = thigh.transform
+    local tmCalf = calf.transform
+    local a = tmCalf.row4 - tmThigh.row4
+    local b = foot.transform.row4 - tmCalf.row4
+    if (length a) < 1e-5 or (length b) < 1e-5 do throw "膝盖驱动的肢段过短"
+    a = normalize a
+    b = normalize b
+    /* 和校正骨使用相同的有符号屈伸角。默认绑定朝向 -Y，只有绑定时用它统一左右符号。 */
+    local hint = cross [0,-1,0] a
+    if (length hint) < 1e-5 do throw "绑定帧大腿方向与角色前向平行"
+    hint = normalize hint
+    local h = tmThigh.row3 - (a * (dot tmThigh.row3 a))
+    if (length h) < 1e-5 then h = hint else h = normalize h
+    if (dot h hint) < 0.0 do h = -h
+    local f = normalize (cross a h)
+    local sn = -(dot b f)
+    local cs = dot a b
+    if (sn*sn + cs*cs) < 1e-8 do throw "膝盖驱动的绑定姿势偏离屈伸平面"
+    local bindDeg = atan2 sn cs
+    tmThigh.row4 = [0,0,0]
+    tmCalf.row4 = [0,0,0]
+    local origCtrl = morpherMod[channel].controller
+    local stage = "controller"
+    local reason = ""
+    local attached = false
+    try
+    (
+        with animate off
+        (
+            local ctrl = float_script()
+            stage = "variables"
+            ctrl.addNode "kmThigh" thigh
+            ctrl.addNode "kmCalf" calf
+            ctrl.addConstant "kmLower" (b * (inverse tmCalf))
+            ctrl.addConstant "kmHinge" (h * (inverse tmThigh))
+            ctrl.addConstant "kmBindDeg" bindDeg
+            ctrl.addConstant "kmBegin" (beginDeg as float)
+            ctrl.addConstant "kmPeak" (peakDeg as float)
+            ctrl.addConstant "kmEnd" (endDeg as float)
+            stage = "expression"
+            ctrl.setExpression (mmd2maxKneeMorphDriverExpression())
+            stage = "attach"
+            morpherMod[channel].controller = ctrl
+            attached = true
+            if (classOf morpherMod[channel].controller) != Float_Script do throw "通道控制器没有写入"
+            stage = "readback"
+            if (abs (WM3_MC_GetValue morpherMod channel)) > 0.001 do throw "膝盖驱动静止帧不为零"
+        )
+    )
+    catch
+    (
+        reason = stage + " " + (getCurrentException() as string)
+        try ( reason += "\n" + (getCurrentExceptionStackTrace() as string) ) catch ( reason += " (trace unavailable)" )
+    )
+    if reason != "" do
+    (
+        if attached and origCtrl != undefined do with animate off (morpherMod[channel].controller = origCtrl)
+        throw ("膝盖 Morpher 通道 " + (channel as string) + " 驱动安装失败 " + reason)
+    )
+    true
+)
+
+/* 在绑定帧、添加 Skin 之前安装。独立于后续的表情 Morpher。
+   需要 mmd2maxReadTable / Rows / ColPos / Log 及 mmd2maxDriveKneeChannel。 */
+fn mmd2maxInstallKneePoses meshObj boneNodes =
+(
+    local poseFile = (getFilenamePath MMD2MAX_WEIGHTS) + "knee_poses.tsv"
+    if not (doesFileExist poseFile) do return 0
+    local tbl = mmd2maxReadTable poseFile
+    local rows = mmd2maxRows tbl
+    if rows.count == 0 do return 0
+    if not (isValidNode meshObj) do throw "Knee Contact 缺少基准网格"
+    local headers = #("side","thigh","calf","foot","begin_deg","peak_deg","end_deg","vertex_index","dx","dy","dz")
+    local cols = for label in headers collect (mmd2maxColPos tbl label)
+    local nMax = 0
+    for col in cols where col > nMax do nMax = col
+    local blocks = #()
+    local cur = undefined
+    local seen = #{}
+    local targets = #()
+    local morpherMod = undefined
+    local added = false
+    local verified = 0
+    local reason = ""
+    local stage = "mesh"
+    try
+    (
+        if (classOf meshObj.baseObject) != Editable_Mesh do
+        (
+            if meshObj.modifiers.count > 0 do throw "基准网格已有修改器，无法安全转为 Editable_Mesh"
+            meshObj = convertTo meshObj Editable_Mesh
+        )
+        local nVerts = meshObj.numVerts
+        /* 先整表校验。块内为侧别、三根骨的 Max 下标、起峰末角、顶点位移数组和顶点选择集。 */
+        for i = 1 to rows.count do
+        (
+            stage = "knee_poses.tsv row " + ((i + 1) as string)
+            local r = rows[i]
+            if r.count < nMax do throw "缺少字段"
+            local side = r[cols[1]]
+            if side != "L" and side != "R" do throw "side 必须为 L 或 R"
+            local ids = for j = 2 to 4 collect ((r[cols[j]] as integer) + 1)
+            local lo = r[cols[5]] as float
+            local pk = r[cols[6]] as float
+            local hi = r[cols[7]] as float
+            if not (lo >= 0.0 and lo < pk and pk <= hi and hi <= 180.0) do throw "屈膝角度区间非法"
+            local newBlock = cur == undefined
+            if not newBlock do newBlock = (cur[1] != side or cur[6] != pk)
+            if newBlock then
+            (
+                if blocks.count >= 100 do throw "超过 Morpher 的 100 个通道"
+                for old in blocks where old[1] == side and old[6] == pk do throw "同侧同峰值必须连续排列"
+                for j = 1 to 3 do
+                (
+                    local idx = ids[j]
+                    if idx < 1 or idx > boneNodes.count do throw ("骨号越界 " + headers[j+1])
+                    if not (isValidNode boneNodes[idx]) do throw ("缺少骨骼 " + headers[j+1])
+                    local chainNames = #("Thigh", "Calf", "Foot")
+                    local requiredName = "Bip001 " + side + " " + chainNames[j]
+                    if boneNodes[idx].name != requiredName do throw ("膝部骨链不匹配，应为 " + requiredName)
+                )
+                seen = #{}
+                cur = #(side,ids[1],ids[2],ids[3],lo,pk,hi,#(),seen)
+                append blocks cur
+            )
+            else if cur[2] != ids[1] or cur[3] != ids[2] or cur[4] != ids[3] or cur[5] != lo or cur[7] != hi do
+                throw "同一通道的骨链或角度区间不一致"
+            local vi = (r[cols[8]] as integer) + 1
+            if vi < 1 or vi > nVerts do throw ("顶点越界 " + r[cols[8]])
+            if seen[vi] do throw ("同一通道的顶点重复 " + r[cols[8]])
+            seen[vi] = true
+            local delta = [(r[cols[9]] as float),(r[cols[10]] as float),(r[cols[11]] as float)]
+            append cur[8] #(vi,delta)
+        )
+        with animate off
+        (
+            stage = "base copy"
+            local neutral = copy meshObj
+            append targets neutral
+            hide neutral
+            while neutral.modifiers.count > 0 do deleteModifier neutral 1
+            if neutral.numVerts != nVerts do throw "基准副本顶点数改变"
+            stage = "add Morpher"
+            morpherMod = Morpher()
+            morpherMod.name = "Knee Contact"
+            addModifier meshObj morpherMod
+            added = true
+            setCommandPanelTaskMode #modify
+            select meshObj
+            modPanel.setCurrentObject morpherMod
+            if WM3_MC_BuildFromNode == undefined do
+                try (pluginManager.loadClass MorpherMXS) catch (mmd2maxLog "Knee Contact 无法预加载 MorpherMXS")
+            if WM3_MC_BuildFromNode == undefined do throw "缺少 WM3_MC_BuildFromNode"
+            for ch = 1 to blocks.count do
+            (
+                local b = blocks[ch]
+                local chName = "Knee " + b[1] + " " + (b[6] as string)
+                stage = "target " + chName
+                local target = neutral
+                if ch < blocks.count do
+                (
+                    target = copy neutral
+                    append targets target
+                    hide target
+                )
+                target.name = chName
+                in coordsys world
+                (
+                    for o in b[8] do setVert target o[1] ((getVert target o[1]) + o[2])
+                )
+                /* 通道只影响本段有位移的顶点。否则会把下层表情拉回静止帧。 */
+                setVertSelection target b[9]
+                update target
+                stage = "build " + chName
+                WM3_MC_BuildFromNode morpherMod ch target
+                if not (WM3_MC_HasData morpherMod ch) do throw "目标写入失败"
+                WM3_MC_SetUseVertexSel morpherMod ch true
+                stage = "drive " + chName
+                mmd2maxDriveKneeChannel morpherMod ch boneNodes[b[2]] boneNodes[b[3]] boneNodes[b[4]] b[5] b[6] b[7]
+            )
+        )
+    )
+    catch (reason = stage + " " + (getCurrentException() as string))
+    /* 无论哪一步失败，临时网格都只在此处统一清理。 */
+    for t in targets where isValidNode t do
+        try (delete t) catch (reason += " 清理临时网格失败 " + (getCurrentException() as string))
+    if reason == "" do
+    (
+        try
+        (
+            for ch = 1 to blocks.count do
+            (
+                stage = "verify " + (ch as string)
+                if not (WM3_MC_HasData morpherMod ch) do throw "删除目标后通道数据丢失"
+                if not (WM3_MC_GetUseVertexSel morpherMod ch) do throw "通道选择集没有生效"
+                if (classOf morpherMod[ch].controller) != Float_Script do throw "缺少屈膝控制器"
+                if (abs (WM3_MC_GetValue morpherMod ch)) > 0.001 do throw "绑定帧通道权重非零"
+                verified += 1
+            )
+            if verified != blocks.count do throw "通道数不符"
+        )
+        catch (reason = stage + " " + (getCurrentException() as string))
+    )
+    if reason != "" do
+    (
+        if added do try (deleteModifier meshObj morpherMod) catch (reason += " 回滚修改器失败 " + (getCurrentException() as string))
+        throw ("Knee Contact 安装失败 " + reason)
+    )
+    mmd2maxLog ("Knee Contact 通道=" + (verified as string) + " 顶点位移=" + (rows.count as string))
+    verified
+)
+
 fn mmd2maxApplySkin meshes boneNodes =
 (
     if meshes.count == 0 do throw "没有可蒙皮的网格"
@@ -6744,12 +7487,16 @@ fn mmd2maxApplySkin meshes boneNodes =
     /* 先统一转成 Editable_Mesh，并从网格对象直接取顶点数。
        不要用 skinOps.GetNumberVertices：它在 Skin 尚未初始化/未激活时会返回 0
        （实跑踩到：明明网格名为 default、骨骼也加进去了，却报「顶点数 0」）。
-       这样取数同时也真实反映 OBJ 导入是否启用了 Weld（焊点会改变顶点数）。 */
-    if (classOf meshObj) != Editable_Mesh do
+       先比对数量，发生拆点或焊点时不要在错位的网格上添加 Skin。 */
+    if (classOf meshObj.baseObject) != Editable_Mesh do
         meshObj = convertTo meshObj Editable_Mesh
     local meshVertexCount = meshObj.numVerts
     mmd2maxLog ("网格顶点数（取自网格对象）：" + (meshVertexCount as string))
     mmd2maxReport "mesh" "vertex_count" "-" meshVertexCount
+    if meshVertexCount != MMD2MAX_VERTS do
+        throw ("网格顶点数 " + (meshVertexCount as string) + " 与权重顶点数 " + (MMD2MAX_VERTS as string) + " 不一致，请检查 OBJ 拆点或焊点选项。")
+
+    mmd2maxInstallKneePoses meshObj boneNodes
 
     local skinMod = Skin()
     addModifier meshObj skinMod
@@ -6853,16 +7600,6 @@ fn mmd2maxApplySkin meshes boneNodes =
     mmd2maxLog ("读取权重行数：" + (wlines.count as string))
     -- 顶点数取自网格对象本身（见上方 meshVertexCount），不用 skinOps.GetNumberVertices
     local vertexCount = meshVertexCount
-    /* 期望顶点数直接来自 CFG（mmd2maxCfgInt 已保证是正整数）。
-       M1b 前这里是 `try ( MMD2MAX_VERTS as integer ) catch ( expected = 0 )` 再加
-       `if expected > 0 and …`：配置没读到时 expected=0，整条顶点数校验被静默跳过，
-       权重照样按序号写进去 —— 正是「日志绿、场景错」的那类写法。 */
-    local expected = MMD2MAX_VERTS
-
-    /* 审查项 P1#18：顶点数必须严格一致，否则权重按顶点序号写会整体错位。
-       这里直接抛错，而不是只告警。 */
-    if vertexCount != expected do
-        throw ("网格顶点数 " + (vertexCount as string) + " 与期望 " + (expected as string) + " 不一致，权重可能错位，已中止。")
     if wlines.count != vertexCount do
         throw ("权重行数 " + (wlines.count as string) + " 与网格顶点数 " + (vertexCount as string) + " 不一致，已中止。")
 
@@ -6932,46 +7669,101 @@ fn mmd2maxApplySkin meshes boneNodes =
             mmd2maxLog ("权重进度：" + (i as string) + "/" + (wlines.count as string))
     )
 
-    /* 方案 A（用户 2026-11-09，K 动作要保关节体积）：按 SDEF/QDEF 顶点清单恢复
-       Skin 的双四元数混合。M1b 当年删掉这条分支的理由是「跑过的五个模型全
-       has_sdef=0、属性名没验过」，而实测林尼/茜特拉莉都是 has_sdef=1。
-       探针（3ds Max 2022）读数：Skin 的 enableDQ 默认 true，但逐顶点
-       skinOps.getVertexDQWeight 全是 0.0（实际全线性）；skinOps.setVertexDQWeight
-       写 1.0 后回读 1.0，确实生效。DQ 只需要骨权重与骨变换矩阵，不需要 PMX 的
-       C/R0/R1，所以对源模型标成 SDEF/QDEF 的顶点开 DQ=1、其余保持线性即可。
-       MMD 特有的球面变形中心 C/R0/R1 仍无法还原，特写大角度时可用 Morph Angle
-       Deformer 再补。 */
-    local sdefFile = MMD2MAX_SDEF as string
-    if sdefFile != "" and (doesFileExist sdefFile) do
+    /* SDEF/QDEF 仍由原始单列表驱动，固定 DQ=1（近似，不能复原 MMD 的 C/R0/R1）。
+       joint_blend.tsv 仅补其它关节点的混合量，绝不参与原生膝铰链的选择。
+       两表先校验再写，每点只写一次。Max 2022 新建 Skin 逐点 DQ 默认是 0。 */
+    local dqError = undefined
+    local dqStage = "读取表格"
+    local dqIndex = -1
+    try
     (
-        local sf = openFile sdefFile
-        if sf != undefined do
+        local jointFile = (getFilenamePath MMD2MAX_WEIGHTS) + "joint_blend.tsv"
+        if not (doesFileExist jointFile) do jointFile = ""  -- 兼容未导出扩展表的旧版本
+        local dqFiles = #(MMD2MAX_SDEF, jointFile)
+        local dqExpected = for vi = 1 to meshVertexCount collect 0.0
+        local dqSource = for vi = 1 to meshVertexCount collect 0
+        local dqOriginal = 0
+        local dqExtra = 0
+        local dqOverlap = 0
+        for srcId = 1 to dqFiles.count do
         (
-            try ( skinMod.enableDQ = true ) catch ( -- 允许失败：探针实测该属性默认已 true，逐顶点 DQ 权重才是关键
-                mmd2maxLog "  DQ 蒙皮：enableDQ 写入失败，保持 Max 默认值" )
-            local dqCount = 0
-            local dqFail = 0
-            while not (eof sf) do
+            if dqFiles[srcId] == "" do continue
+            dqStage = "读取 " + dqFiles[srcId]
+            dqIndex = -1
+            local dqTable = mmd2maxReadTable dqFiles[srcId]
+            local dqVertCol = mmd2maxColPos dqTable "vertex_index"
+            local dqWeightCol = 0
+            if srcId == 2 do dqWeightCol = mmd2maxColPos dqTable "dq_weight"
+            if dqTable[1].count != srcId do throw "DQ 表头列数错误"
+            for dqRow in (mmd2maxRows dqTable) do
             (
-                local ln = readLine sf
-                if ln != undefined and ln != "" and ln != "vertex_index" do
+                dqIndex = -1
+                if dqRow.count != dqTable[1].count do throw ("DQ 数据列数错误：" + (dqRow as string))
+                local idxText = dqRow[dqVertCol]
+                dqIndex = idxText as integer
+                if (dqIndex as string) != idxText or dqIndex < 0 or dqIndex >= meshVertexCount do
+                    throw ("无效的 vertex_index：" + idxText)
+                local slotDQ = dqIndex + 1
+                if dqSource[slotDQ] == srcId do throw "同表重复的 vertex_index"
+                if srcId == 1 then
                 (
-                    local viDQ = undefined
-                    try ( viDQ = ln as integer ) catch ( viDQ = undefined )
-                    if viDQ != undefined and viDQ >= 0 and viDQ < meshVertexCount do
+                    dqExpected[slotDQ] = 1.0
+                    dqOriginal += 1
+                )
+                else
+                (
+                    /* “abc” as float 可能变成 0，须先检查十进制文本。 */
+                    local valText = dqRow[dqWeightCol]
+                    if valText == "" or valText == "." or (filterString valText "0123456789.").count > 0 \
+                        or (mmd2maxSplit valText ".").count > 2 do throw ("无效的 dq_weight：" + valText)
+                    local valDQ = valText as float
+                    if not (valDQ >= 0.0 and valDQ <= 1.0) do throw ("dq_weight 超出 [0,1]：" + valText)
+                    if dqSource[slotDQ] == 1 then dqOverlap += 1
+                    else
                     (
-                        try ( skinOps.setVertexDQWeight skinMod (viDQ + 1) 1.0; dqCount += 1 ) \
-                            catch ( dqFail += 1 )
+                        dqExpected[slotDQ] = valDQ
+                        if valDQ > 0.0 do dqExtra += 1
                     )
                 )
+                dqSource[slotDQ] = srcId
             )
-            close sf
-            mmd2maxLog ("  DQ 蒙皮：SDEF/QDEF 顶点刷 DQ=1 共 " + (dqCount as string) \
-                + " 个，失败 " + (dqFail as string) + " 个")
+        )
+
+        mmd2maxLog ("  DQ 蒙皮：SDEF/QDEF 固定为 1 共 " + (dqOriginal as string) \
+            + "，额外关节混合 " + (dqExtra as string) + "，重叠保留原值 " + (dqOverlap as string) \
+            + "，扩展表存在=" + ((jointFile != "") as string))
+        if dqOriginal + dqExtra > 0 do
+        (
+            dqStage = "启用 Skin.enableDQ"
+            dqIndex = -1
+            skinMod.enableDQ = true
+            if skinMod.enableDQ != true do throw "enableDQ 回读未启用"
+            dqStage = "写入 skinOps.setVertexDQWeight"
+            for vi = 1 to meshVertexCount where dqExpected[vi] > 0.0 do
+            (
+                dqIndex = vi - 1
+                skinOps.setVertexDQWeight skinMod vi dqExpected[vi]
+            )
+            /* 全量回读也覆盖未写点，可发现下标偏移和其它位置被意外刷上 DQ。 */
+            dqStage = "回读 skinOps.getVertexDQWeight"
+            local maxDQError = 0.0
+            for vi = 1 to meshVertexCount do
+            (
+                dqIndex = vi - 1
+                local gotDQ = skinOps.getVertexDQWeight skinMod vi
+                local diffDQ = abs (gotDQ - dqExpected[vi])
+                if not (diffDQ <= 0.0001) do
+                    throw ("期望 " + (dqExpected[vi] as string) + "，实际 " + (gotDQ as string))
+                if diffDQ > maxDQError do maxDQError = diffDQ
+            )
+            mmd2maxLog ("  DQ 蒙皮回读：" + (meshVertexCount as string) \
+                + " 个顶点，最大混合量误差=" + (maxDQError as string))
         )
     )
-
+    catch (dqError = getCurrentException())
     enableSceneRedraw()
+    if dqError != undefined do
+        throw ("DQ 蒙皮失败：" + dqStage + "，vertex_index=" + (dqIndex as string) + "，" + (dqError as string))
     local weightElapsed = ((timeStamp() - weightStart) / 1000.0) as string
     /* MaxScript 换行即语句结束，不能把 + 放在续行行首（会报 expected <factor>），
        这里改用局部变量分步拼接，保证每行都是完整语句。 */
@@ -7415,13 +8207,27 @@ fn mmd2maxBuildMorpher meshObj morphFile =
         return true
     )
 
+    /* 保留每个通道独立的目标，仅读取一次带完整 Skin / Morpher 栈的本体。
+       模板最后用作末通道的目标，沿用原有逐通道校验与清理。 */
+    local morphStart = timeStamp()
+    local neutralTarget = copy meshObj
+    hide neutralTarget
+    while neutralTarget.modifiers.count > 0 do deleteModifier neutralTarget 1
+    if (classOf neutralTarget) != Editable_Mesh do neutralTarget = convertTo neutralTarget Editable_Mesh
+    local neutralCount = neutralTarget.numVerts
+    if neutralCount != meshObj.numVerts do throw "Morpher 基准副本顶点数改变"
+    local morphCopyMs = timeStamp() - morphStart
+    local morphBuildMs = 0
     local built = 0
     local targets = #()
-    for b in blocks do
+    for blockIdx = 1 to blocks.count do
     (
+        local b = blocks[blockIdx]
         local name = b[1]
         local offsets = b[2]
-        local target = copy meshObj
+        local copyStart = timeStamp()
+        local target = if blockIdx == blocks.count then neutralTarget else (copy neutralTarget)
+        morphCopyMs += (timeStamp() - copyStart)
         /* 通道名跟着「目标节点名」走：实测 BuildFromNode 之后 WM3_MC_GetName 1..8 号
            回来的是 default001..default008 —— 就是 meshObj（OBJ 里那个组叫 default）的
            副本自动编号名。所以先把副本改名成表情名，通道名自然就对了：08:20 那轮
@@ -7432,15 +8238,13 @@ fn mmd2maxBuildMorpher meshObj morphFile =
            场景里可见 —— 用户看到「多出来一个和自己重叠、选不中、也不受 Biped 控制的
            模型」就是这个（7 个完全重叠，看着像 1 个）。 */
         try ( hide target ) catch ( mmd2maxLog ("  表情副本没藏成：用户会在场景里看到一个和自己重叠、选不中也不受 Biped 控制的网格（" + (name as string) + "）") )
-        /* copy 会把 Skin / Morpher 一并复制过来：必须清空修改器栈，
-           否则目标网格会跟着 Biped 变形，morph 偏移就套在变形后的顶点上。 */
-        try ( while target.modifiers.count > 0 do deleteModifier target 1 ) catch ( mmd2maxLog ("  表情副本修改器没清空（偏移会套在变形后的顶点上）：" + (name as string) + " " + (getCurrentException() as string)) )
-        if (classOf target) != Editable_Mesh do target = convertTo target Editable_Mesh
+        if target.modifiers.count != 0 or target.numVerts != neutralCount do
+            throw ("Morpher 副本修改器或顶点不符：" + name)
         for o in offsets do
         (
             local vi = o[1]
             local offv = o[2]
-            if vi >= 1 and vi <= target.numVerts do
+            if vi >= 1 and vi <= neutralCount do
             (
                 local v = getVert target vi
                 setVert target vi (v + offv)
@@ -7454,6 +8258,7 @@ fn mmd2maxBuildMorpher meshObj morphFile =
         local chIdx = built + 1
         local okBuild = false
         local errMsg = ""
+        local buildStart = timeStamp()
         try ( WM3_MC_BuildFromNode morpherMod chIdx target; okBuild = true )
         catch ( errMsg = getCurrentException() )
         if not okBuild do
@@ -7462,6 +8267,7 @@ fn mmd2maxBuildMorpher meshObj morphFile =
             try ( WM3_MC_SetTarget morpherMod chIdx target; okBuild = true )
             catch ( errMsg = errMsg + " / " + (getCurrentException()) )
         )
+        morphBuildMs += (timeStamp() - buildStart)
         if okBuild then
         (
             /* 这里绝不再调 WM3_SetChannelName：08:20 那轮实测它 61/61 全部抛异常
@@ -7477,6 +8283,8 @@ fn mmd2maxBuildMorpher meshObj morphFile =
             mmd2maxLog ("Morpher 通道构建失败：" + (name as string) + " " + errMsg)
         )
     )
+    mmd2maxLog ("Morpher 耗时 (ms) 总计=" + ((timeStamp() - morphStart) as string) \
+        + " 复制=" + (morphCopyMs as string) + " 建通道=" + (morphBuildMs as string))
     /* 关键自检：WM3_MC_SetTarget 只「设置已有通道的目标」，若它并不新建通道，
        上面几次都会写到同一个通道（built 照样等于表情数，但实际只有 1 个表情）。
        WM3_NumberOfChannels 不能用来判断成败 —— 它报的是容量（100 的整数倍）。
@@ -8472,35 +9280,27 @@ fn mmd2maxMain =
     /* 判据报告紧随其后重建：往后每一步只往里追加读数。放在 InitLog 之后是因为
        它也用 createFile —— 早于日志建立没坏处，但摘要先行能让日志里先有路径证据。 */
     mmd2maxReportInit()
-    /* 只有源模型含 SDEF/QDEF 顶点（sdef_vertices.tsv 有数据行）时，才让 Calf
-       跳过转角、保留 Biped 原生膝铰链（前后折）。纯线性模型（香菱/瓦雷莎）保持
-       既有姿态与定价：实测跳过转角会让膝点偏差从 0.16/0.25cm 涨到 1.37/1.26cm。 */
-    MMD2MAX_LEG_NATIVE = false
-    local sdefProbePath = MMD2MAX_SDEF as string
-    if sdefProbePath != "" and (doesFileExist sdefProbePath) do
-    (
-        local sdefProbe = openFile sdefProbePath
-        if sdefProbe != undefined do
-        (
-            /* 这台 Max 的 readLine 在文件结尾会抛 "Read past end of file"（不是返回
-               undefined），所以表头之下没有数据行的文件（纯线性模型，零 SDEF 顶点）
-               第二句 readLine 会直接炸。用 try/catch 兜底成 undefined：有数据行才把
-               Calf 设回 Biped 原生膝铰链，无数据行（firstLine=undefined）保持 false。 */
-            local hdrLine = undefined
-            local firstLine = undefined
-            try ( hdrLine = readLine sdefProbe ) catch ( hdrLine = undefined )
-            try ( firstLine = readLine sdefProbe ) catch ( firstLine = undefined )
-            if firstLine != undefined and firstLine != "" do MMD2MAX_LEG_NATIVE = true
-            close sdefProbe
-        )
-    )
-    mmd2maxLog ("  Calf 原生膝铰链=" + (MMD2MAX_LEG_NATIVE as string))
+    mmd2maxLog "  Calf 原生膝铰链=true（独立于蒙皮类型）"
     mmd2maxPrepareScene()
     mmd2maxReport "pass" "ran" "scene_prepare" 1
     mmd2maxImportObj()
     mmd2maxReport "pass" "ran" "mesh_import" 1
     local boneNodes = mmd2maxCreateBones()
     local meshes = mmd2maxMeshes()
+    /* 先在局部空间做表情和膝盖修形，再由 Skin 随骨架变换。
+       表情放在 Skin 上层时，眨眼会把其它部位错误地拉回绑定姿态。 */
+    local meshObj = undefined
+    if meshes.count > 0 do meshObj = meshes[1]
+    if meshObj != undefined do
+    (
+        /* 直接读键，不再 try/catch 兜空串（#56）：MMD2MAX_MORPHS 是 CFG_KEYS 里的键，
+           mmd2maxLoadCfg 缺键即抛，所以「读不到」根本到不了这里；而 catch 会把
+           「配置丢了」压成「这一轮没有表情」——蒙皮照常、morph 静默不建、日志全绿。
+           空串仍然是合法值（= 这一轮不做表情），判据留在 if 上。 */
+        local morphFile = MMD2MAX_MORPHS as string
+        if morphFile != "" do mmd2maxBuildMorpher meshObj morphFile
+    )
+
     if mmd2maxSkinEnabled() then
     (
         mmd2maxApplySkin meshes boneNodes
@@ -8517,18 +9317,6 @@ fn mmd2maxMain =
        不再建 Link Constraint。无该控制器的模型（香菱/林尼等）自动跳过。 */
     mmd2maxBreastConstraints boneNodes
 
-    /* v2 改进落地：表情 -> Morpher 通道；物理刚体/关节 -> 代理与约束。 */
-    local meshObj = undefined
-    if meshes.count > 0 do meshObj = meshes[1]
-    if meshObj != undefined do
-    (
-        /* 直接读键，不再 try/catch 兜空串（#56）：MMD2MAX_MORPHS 是 CFG_KEYS 里的键，
-           mmd2maxLoadCfg 缺键即抛，所以「读不到」根本到不了这里；而 catch 会把
-           「配置丢了」压成「这一轮没有表情」——蒙皮照常、morph 静默不建、日志全绿。
-           空串仍然是合法值（= 这一轮不做表情），判据留在 if 上。 */
-        local morphFile = MMD2MAX_MORPHS as string
-        if morphFile != "" do mmd2maxBuildMorpher meshObj morphFile
-    )
     local physFile = MMD2MAX_PHYSICS as string
     if physFile != "" do
     (
@@ -8607,7 +9395,9 @@ fn mmd2maxMain =
 
     mmd2maxLog ("保存：" + (MMD2MAX_OUTPUT as string))
     local saveStart = timeStamp()
-    saveMaxFile MMD2MAX_OUTPUT useFileDialog:false quiet:true
+    local savedOK = saveMaxFile MMD2MAX_OUTPUT useFileDialog:false quiet:true
+    if savedOK != true or not (doesFileExist MMD2MAX_OUTPUT) do
+        throw ("保存失败，未写成功标记：" + (MMD2MAX_OUTPUT as string))
     local saveElapsed = ((timeStamp() - saveStart) / 1000.0) as string
     mmd2maxLog ("保存耗时：" + saveElapsed + " 秒")
 
@@ -8642,7 +9432,7 @@ fn mmd2maxMain =
     /* 装配收尾哨兵（#137）：写在保存 / 判据报告 / 视口截图全部落盘之后、决定退不退之前。
        上层 tools/obj_run.py 在 KEEPOPEN=true 时靠这一行收尾 —— 只等 success.json 不够，
        成功标记刻意排在截图之前（截图出错不该毁掉产物），那时截图还没抓完、REPORT 还在写。 */
-    mmd2maxLog "装配收尾完成 MMD2MAX_DONE（保存 / 判据报告 / 视口截图全部落盘）"
+    mmd2maxLog "装配收尾完成 MMD2MAX_DONE（保存及后置步骤已结束，截图按开关执行）"
 
     /* 只有显式关掉 MMD2MAX_KEEPOPEN（obj_run 的 --quit）才自己退出。
        #137 之前这一刀挂在「非交互」上，于是自动装配跑完就把用户想看的场景关掉了；

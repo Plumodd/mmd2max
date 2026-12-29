@@ -33,6 +33,7 @@ setTransform #pos 只搬 pivot 不改朝向……）。**不许**照着某轮报
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
 # 报告表里 pass 行的前两个字段（第三列是 pass id）。与 verdicts 的拼表键同一套词。
@@ -62,7 +63,8 @@ CONVERGE_MAX_ITERS = 3
 # 方向当然是对的（createBone 直接吃 head/tail），可它挂在一个**会被转动的父级**下面 ——
 # 父级一次 setTransform，子骨的世界变换就跟着走（改挂那段正是靠「先记 worldTM、链接后
 # 写回去」才没飞散）。所以任何一次挪动 Biped 都必须在它之后重量附属骨方向。
-POSE_FACTS = ("bone_rb", "box_rb", "foot_chain", "placement",
+# 膝铰链初调后仍会重摆和复调，腿链姿态的后续写入也会改变铰链和脚掌的轴向读数。
+POSE_FACTS = ("bone_rb", "box_rb", "foot_chain", "leg_hinge", "placement",
               "segment", "struct_dir", "toe_snap")
 
 
@@ -103,7 +105,7 @@ def _pass(pass_id: str, title: str, *, requires: tuple[str, ...] = (),
 # id 一律 ASCII：这些字符串要进 MMD2MAX.REPORT 的第三列，也会被人在日志里 grep。
 PASSES: tuple[Pass, ...] = (
     _pass("scene_prepare", "清场与单位设置", writes=()),
-    _pass("mesh_import", "导入 OBJ 网格", requires=("scene_prepare",)),
+    _pass("mesh_import", "导入 OBJ 网格", requires=("scene_prepare",), writes=("material",)),
     _pass("biped_create", "建 Biped 并进入 Figure 模式",
           requires=("mesh_import",)),
     # 回滚自检（M4d）：拍基准 → 存 .fig → 把一根骨的骨盒撑大 30% → 读图 → 三列差值回 0。
@@ -146,10 +148,9 @@ PASSES: tuple[Pass, ...] = (
     # 膝铰链轴修正（2026-11-10）：绕腿长轴转大腿使局部 Z 对齐 bodyRight，
     # 再反向转小腿把脚掌朝向复原。脚本里排在 thigh_roll 之后、收尾重摆之前；
     # 它会挪动腿链（踝/脚掌），故 moves=True，由紧随其后的收尾与复摆重测。
-    # 之前只报了 pass/ran/leg_hinge 与 leg_hinge/* 四行读数却没登记，
-    # 每轮都产生 5 条 orphan + 1 条 timeline 噪声。
+    # 膝铰链初调只登记执行。收尾还会沿髋踝轴复调，最终轴向交给 foot_chain_check。
     _pass("leg_hinge", "膝铰链轴修正（小腿前后折）", requires=("thigh_roll",),
-          writes=("leg_hinge",), moves=True),
+          moves=True),
     # 收尾是**两道写**（先全摆、再只转方向优先的骨），算一个 pass：它可能整段不跑
     # （没有任何骨被转走或被拽走时本就不该跑），所以 optional。
     _pass("finish_pose", "收尾重摆 + 收尾转角", requires=("leg_hinge",),
@@ -216,8 +217,8 @@ PASSES: tuple[Pass, ...] = (
     _pass("figure_exit", "退出 Figure 模式", requires=("toe_box_final",)),
     # 以下五道是终局复核：它们只读不写，所以 invalidates 全空，但要排在
     # figure_exit 之后（骨盒朝向在 Figure 模式内读出来是另一套数）。
-    _pass("foot_chain_check", "脚链向 / 盒隙复核（偏航只记日志）",
-          requires=("figure_exit",), writes=("foot_chain",)),
+    _pass("foot_chain_check", "膝铰链、脚链向与盒隙复核",
+          requires=("figure_exit",), writes=("foot_chain", "leg_hinge")),
     _pass("segment_check", "段校验（两 pivot 实距）",
           requires=("foot_chain_check",), writes=("segment",)),
     _pass("placement_check", "关键关节落位复核",
@@ -245,17 +246,17 @@ PASSES: tuple[Pass, ...] = (
     # 否则上面四道复核全都成了陈旧读数，而只有这条注释会提醒我们。
     _pass("accessory_build", "附属骨（BoneGeometry）与改挂",
           requires=("biped_create",), writes=("accessory",), invalidates=()),
+    _pass("morpher_build", "表情（Morpher 通道）", requires=("mesh_import",),
+          writes=("morpher",), optional=True),
+    # 两者都运行时，表情要先进入网格的局部空间。audit 会跳过本轮未运行的可选依赖。
     _pass("skin_apply", "蒙皮（Skin 修改器）",
-          requires=("accessory_build", "mesh_import"),
+          requires=("accessory_build", "mesh_import", "morpher_build"),
           writes=("mesh", "skin"), optional=True),
     # 蒙皮回读（M4b）：读的是场景里那个 Skin 修改器，期望值来自 weights.tsv / bones.tsv。
-    # 它排在 skin_apply 之后、morpher_build 之前，因为 `writes` 里的 skin_rb 只能由这一段报，
-    # 而 Morpher 会往同一个网格上叠通道 —— 回读必须在通道建立之前量，量的才是蒙皮那一刻的权重。
+    # 表情和姿势修形在 Skin 下方，绑定帧驱动量为零。Skin 写完立即回读。
     # optional 的理由只有 `--no-skin`：蒙皮整段跳过时这里无事可读。
     _pass("skin_verify", "蒙皮回读复核（场景 Skin 读回）",
           requires=("skin_apply",), writes=("skin_rb",), optional=True),
-    _pass("morpher_build", "表情（Morpher 通道）", requires=("mesh_import",),
-          writes=("morpher",), optional=True),
     # 物理段（#122）：这一段以前只有 `pass/ran` 一行，整串计数（created / rigidFail /
     # rotFail / capFalls / worldFail / layerFail…）只落 mmd2maxLog，所以「刚体少建了 1 个」
     # 从来不是判据，是人读日志读出来的。现在它报 physics_rb，作者归这里。
@@ -562,16 +563,31 @@ def audit_attribution(ran: dict[str, list[int]],
     return problems
 
 
+def _integer_reading(value: str | None) -> Decimal | None:
+    """先判有限整数，确认范围后才转 int，避免截断小数或展开超大指数。"""
+    if value is None:
+        return None
+    try:
+        number = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not number.is_finite() or number != number.to_integral_value():
+        return None
+    return number
+
+
 def audit_gate(report_rows: list[dict[str, str]],
                ran: dict[str, list[int]] | None = None) -> list[str]:
-    """闸门自相一致：出口理由、遍数、达标位三者不许互相打脸。
+    """核对出口理由、遍数、达标位和最后一遍实测的方向超标数。
 
-    这三条数都是 Max 报的**读数**，期望值不在这里 —— 这里只判它们互相之间是否自洽。
     为什么值得单独判：撞上限这件事以前在日志里没有任何痕迹（第 3 遍的日志行和真达标
     的第 3 遍一模一样），所以「循环停了」到底是不是「判据过了」根本无从分辨。
     """
     if ran is None:
         ran = {}
+        for index, row in enumerate(report_rows):
+            if row.get("phase") == PASS_PHASE and row.get("check") == RAN_CHECK:
+                ran.setdefault(row.get("subject", ""), []).append(index)
     values = {(r.get("phase"), r.get("check"), r.get("subject")): r.get("actual", "")
               for r in report_rows}
     got = lambda phase, check: values.get((phase, check, GLOBAL_SUBJECT))  # noqa: E731
@@ -590,27 +606,39 @@ def audit_gate(report_rows: list[dict[str, str]],
         if iters is None:
             problems.append(f"{phase}/iters 没有读数：没法核对 {p.id} 的出口理由")
             continue
-        try:
-            used = int(float(iters))
-        except ValueError:
-            problems.append(f"{phase}/iters 不是数字：{iters!r}")
+        used = _integer_reading(iters)
+        if used is None:
+            problems.append(f"{phase}/iters 必须是有限整数，实际为 {iters!r}")
             continue
         if used > p.max_iters:
             problems.append(f"{p.id} 跑了 {used} 遍，超过注册表声明的上限 "
                             f"{p.max_iters}：Max 那边的循环次数与 MMD2MAX.CFG 分叉了")
+            continue
         if used < 1:
             problems.append(f"{p.id} 的 iters={iters} 而不是 ≥1：循环一次都没跑，"
                             "却还是报出了出口理由")
+            continue
         if reason == "ceiling" and used != p.max_iters:
             problems.append(f"{p.id} 报出口=ceiling 却只跑了 {used} 遍"
                             f"（上限 {p.max_iters}）：不是撞上限停的，这句是假的")
-        if reason == "gate":
-            satisfied = got(phase, "gate_satisfied")
-            if satisfied != "true":
-                problems.append(f"{p.id} 报出口=gate（判据达标）但 gate_satisfied="
-                                f"{satisfied!r}：这正是「循环结束了被当成收敛了」")
-        if reason not in ("gate", "ceiling"):
+        if reason not in (want, "ceiling"):
             problems.append(f"{phase}/{check} 的读数 {reason!r} 不是 gate/ceiling 之一")
+            continue
+        satisfied = got(phase, "gate_satisfied")
+        expected = "true" if reason == want else "false"
+        if satisfied != expected:
+            problems.append(f"{p.id} 报出口={reason} 时 gate_satisfied 应为 {expected}，"
+                            f"实际为 {satisfied!r}")
+        if phase == "converge":
+            # 与 mmd2maxConvergeGate 一致。即使最后一遍恰好达标，也应记录为 gate。
+            last = str(int(used))
+            reading = values.get((phase, "dir_over", last))
+            over = _integer_reading(reading)
+            if over is None or over < 0:
+                problems.append(f"{phase}/dir_over 第 {last} 遍缺少有效的非负整数读数，"
+                                f"实际为 {reading!r}")
+            elif (over == 0) != (reason == want):
+                problems.append(f"{phase}/dir_over 第 {last} 遍为 {over}，与出口 {reason} 矛盾")
     return problems
 
 
